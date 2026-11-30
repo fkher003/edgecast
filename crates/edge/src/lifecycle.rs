@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use redis::aio::ConnectionManager;
@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 use crate::{
     auth_hook::extract_channel_slug,
     mediamtx::{MediaMtxClient, PathItem},
+    ws::hub::WsHub,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +170,7 @@ pub async fn emit_session_event(
 pub async fn run_lifecycle_poller(
     mediamtx: MediaMtxClient,
     mut redis: ConnectionManager,
+    ws_hub: Arc<WsHub>,
     stream_name: String,
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
@@ -192,6 +194,15 @@ pub async fn run_lifecycle_poller(
                     Ok(paths) => {
                         let events = tracker.reconcile(&paths, Utc::now());
                         for event in events {
+                            match &event {
+                                SessionEvent::Started { slug, ts, .. } => {
+                                    ws_hub.set_stream_live(slug, true, Some(ts.to_rfc3339()));
+                                }
+                                SessionEvent::Ended { slug, .. } => {
+                                    ws_hub.set_stream_live(slug, false, None);
+                                }
+                            }
+
                             match emit_session_event(&mut redis, &stream_name, &event).await {
                                 Ok(id) => {
                                     info!(stream_id = %id, ?event, "emitted lifecycle event to Redis Streams");

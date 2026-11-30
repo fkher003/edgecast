@@ -13,10 +13,12 @@ use edge::{
     lifecycle::{SessionEvent, emit_session_event},
     mediamtx::MediaMtxClient,
     revocation::handle_control_payload,
+    ws::hub::WsHub,
 };
 use redis::AsyncCommands;
 use reqwest::Client;
 use serde_json::json;
+use tokio::sync::watch;
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -36,6 +38,20 @@ fn test_config(control_plane_url: String, mediamtx_url: String) -> EdgeConfig {
         key_cache_prefix: "sk_test_m2:".to_string(),
         edge_events_stream: "edge:events:test_m2".to_string(),
         edge_control_channel: "edge:control:test_m2".to_string(),
+        ..EdgeConfig::default()
+    }
+}
+
+fn make_state(config: EdgeConfig, redis: Option<redis::aio::ConnectionManager>) -> AppState {
+    let (_tx, shutdown_rx) = watch::channel(false);
+    let ws_hub = WsHub::new(config.clone());
+    AppState {
+        config,
+        redis,
+        http: Client::new(),
+        metrics_handle: None,
+        ws_hub,
+        shutdown_rx,
     }
 }
 
@@ -67,12 +83,10 @@ async fn auth_hook_allows_valid_key_via_control_plane_fallback() {
         .mount(&mock_cp)
         .await;
 
-    let app = build_router(AppState {
-        config: test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
-        redis: None,
-        http: Client::new(),
-        metrics_handle: None,
-    });
+    let app = build_router(make_state(
+        test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
+        None,
+    ));
 
     let status = post_auth(
         app,
@@ -100,12 +114,10 @@ async fn auth_hook_denies_invalid_key_and_missing_key() {
         .mount(&mock_cp)
         .await;
 
-    let state = AppState {
-        config: test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
-        redis: None,
-        http: Client::new(),
-        metrics_handle: None,
-    };
+    let state = make_state(
+        test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
+        None,
+    );
 
     // Missing key -> 401 without hitting control plane
     let status_missing = post_auth(
@@ -139,12 +151,10 @@ async fn auth_hook_fails_closed_on_control_plane_timeout_and_500() {
         .mount(&mock_cp)
         .await;
 
-    let app_timeout = build_router(AppState {
-        config: test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
-        redis: None,
-        http: Client::new(),
-        metrics_handle: None,
-    });
+    let app_timeout = build_router(make_state(
+        test_config(mock_cp.uri(), "http://127.0.0.1:9997".to_string()),
+        None,
+    ));
 
     let status = post_auth(
         app_timeout,
@@ -161,12 +171,10 @@ async fn auth_hook_fails_closed_on_control_plane_timeout_and_500() {
         .mount(&mock_cp_500)
         .await;
 
-    let app_500 = build_router(AppState {
-        config: test_config(mock_cp_500.uri(), "http://127.0.0.1:9997".to_string()),
-        redis: None,
-        http: Client::new(),
-        metrics_handle: None,
-    });
+    let app_500 = build_router(make_state(
+        test_config(mock_cp_500.uri(), "http://127.0.0.1:9997".to_string()),
+        None,
+    ));
     let status_500 = post_auth(
         app_500,
         json!({ "action": "publish", "path": "live/demo", "query": "key=live_err" }),
@@ -244,12 +252,7 @@ async fn redis_cache_hit_and_slug_binding_and_stream_emit() {
         .await
         .unwrap();
 
-    let state = AppState {
-        config: cfg.clone(),
-        redis: Some(conn.clone()),
-        http: Client::new(),
-        metrics_handle: None,
-    };
+    let state = make_state(cfg.clone(), Some(conn.clone()));
 
     // Matching slug -> 200 OK directly from Redis
     let ok_status = post_auth(

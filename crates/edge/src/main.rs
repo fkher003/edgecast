@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use edge::{
-    AppState, build_router, config::EdgeConfig, lifecycle::run_lifecycle_poller,
-    mediamtx::MediaMtxClient, revocation::run_revocation_listener,
+    AppState, build_router,
+    config::EdgeConfig,
+    lifecycle::run_lifecycle_poller,
+    mediamtx::MediaMtxClient,
+    revocation::run_revocation_listener,
+    ws::hub::{WsHub, run_viewer_coalescer},
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use reqwest::Client;
@@ -29,12 +33,14 @@ async fn main() -> anyhow::Result<()> {
         .timeout(config.auth_timeout + Duration::from_millis(500))
         .build()?;
     let mediamtx = MediaMtxClient::new(config.mediamtx_api_url.clone());
+    let ws_hub = WsHub::new(config.clone());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let poller_handle = tokio::spawn(run_lifecycle_poller(
         mediamtx.clone(),
         redis_conn.clone(),
+        ws_hub.clone(),
         config.edge_events_stream.clone(),
         config.poll_interval,
         shutdown_rx.clone(),
@@ -44,27 +50,35 @@ async fn main() -> anyhow::Result<()> {
         config.redis_url.clone(),
         config.edge_control_channel.clone(),
         mediamtx,
-        shutdown_rx,
+        shutdown_rx.clone(),
     ));
+
+    let coalescer_handle = tokio::spawn(run_viewer_coalescer(ws_hub.clone(), shutdown_rx.clone()));
 
     let state = AppState {
         config: config.clone(),
         redis: Some(redis_conn),
         http,
         metrics_handle: Some(metrics_handle),
+        ws_hub,
+        shutdown_rx,
     };
     let app = build_router(state);
 
     let listener = TcpListener::bind(&config.listen_addr).await?;
     info!(addr = %config.listen_addr, "edgecast-edge listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_tx))
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+    .await?;
 
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         let _ = poller_handle.await;
         let _ = revocation_handle.await;
+        let _ = coalescer_handle.await;
     })
     .await;
 

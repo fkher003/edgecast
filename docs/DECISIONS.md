@@ -12,7 +12,7 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 | [002](#adr-002--mediamtx-as-a-passthrough-media-layer--telemetry-source) | MediaMTX as a passthrough media layer + telemetry source | Accepted |
 | [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Accepted |
 | [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Accepted |
-| [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Planned (M3) |
+| [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Accepted |
 | [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
 | [007](#adr-007--testing-strategy-on-windows--wsl2) | Testing strategy on Windows + WSL2 | Accepted |
 
@@ -146,7 +146,45 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 ## ADR-005 — WebSocket backpressure, rate limiting and horizontal-scale path
 
-**Status:** Planned (M3). Summary: tuned tungstenite buffers, serialize-once fan-out, per-room `broadcast` with lag strikes, send timeouts that drop slow consumers, `governor` (GCRA) per connection + per IP, global connection `Semaphore`, coalesced viewer counts every 2 s. **Horizontal scale is documented, not implemented** (YAGNI for the MVP): N hub replicas behind an LB, chat fan-out via Redis pub/sub `chat:{slug}`, viewer counts via `viewers:{slug}` hash (instanceId → count, TTL).
+**Status:** Accepted (M3)
+
+**Context.** A livestream chat/viewer hub is a classic 1-to-N fan-out workload with asymmetric consumers: one viral room can have thousands of concurrent viewers, some on slow mobile links, plus spammers trying to flood chat or exhaust server RAM with giant payloads or connection storms. Meanwhile, authenticating every chat frame against Node/Postgres would destroy latency and defeat the purpose of placing Rust on the realtime edge.
+
+**Decision.**
+- **Local JWT verification (no Node round-trip):** Rust verifies HS256 JWTs issued by `control-plane` (`jsonwebtoken` crate with shared `JWT_ACCESS_SECRET`), matching the exact `JwtPayload` schema (`sub`, `email`, `displayName`, `channelId`, `slug`, `exp`). Guests without a JWT can join rooms, count toward viewers, read the 50-message history, and receive live chat/status/telemetry; sending `chat` requires a verified JWT.
+- **Per-connection RAM tuning:** Axum WebSocket upgrades are explicitly tuned with `read_buffer_size = 4 KiB`, `write_buffer_size = 0` (immediate flush, no buffered backlog), and `max_message_size = max_frame_size = 2 KiB` (default tungstenite buffers are much larger, which dominates memory at thousands of connections).
+- **Zero-copy serialize-once fan-out:** Room messages (`chat`, `viewers`, `stream_status`, `telemetry`) are serialized to JSON **once** into a reference-counted `axum::extract::ws::Utf8Bytes` (`bytes::Bytes`) and broadcast via a bounded `tokio::sync::broadcast` channel (default capacity 256). Cloning for N receivers is an O(1) atomic refcount bump.
+- **Backpressure & slow-consumer eviction:**
+  - Every `sink.send` is bounded by `ws_send_timeout` (default 2 s). A stalled socket times out and is dropped immediately (`edge_ws_slow_consumer_disconnects_total{reason="send_timeout"}`).
+  - Consumers that fall behind the bounded broadcast ring buffer receive `RecvError::Lagged(n)`, incrementing `lag_strikes`. Exceeding `ws_max_lag_strikes` (default 2) drops the consumer (`reason="lag_strikes"`), protecting fast viewers and bounding RAM.
+  - Heartbeat `Ping` every 15 s drops silent half-open connections after 30 s without a `Pong`.
+- **Rate limiting & admission control:**
+  - Global connection cap via `tokio::sync::Semaphore` (`ws_max_connections`, default 10,000) + per-IP connection cap (`ws_max_conns_per_ip`) checked *before* WebSocket upgrade (returns HTTP `503`). RAII drop guards guarantee permits and room viewer counts never leak.
+  - Chat spam protection via lock-free GCRA token buckets (`governor`): per-connection (3 msg/s, burst 5) and per-IP (50 msg/s, burst 100), returning `{ "type": "rate_limited", "retryAfterMs": ... }` without broadcasting.
+- **Viewer-count coalescing:** Rapid join/leave bursts do *not* broadcast immediately (which would be O(N²) messages). A background ticker flushes `{ "type": "viewers", "count": N }` every 2 s only for rooms whose count changed.
+- **In-memory ring buffer (no chat DB persistence):** Each room keeps a `VecDeque` of the latest 50 chat messages in RAM; late joiners receive it inside `joined.history`.
+- **Horizontal-scale path (documented, deliberately not coded in MVP — YAGNI):**
+  - Run N stateless `edge` replicas behind a WebSocket-capable L4/L7 load balancer (nginx / Envoy).
+  - Fan out room chat across replicas via Redis Pub/Sub `chat:{slug}` (each replica publishes locally-originated chat once and forwards remote messages into its local room `broadcast::Sender`).
+  - Aggregate global viewer counts using a Redis hash `viewers:{slug}` (`instanceId -> localCount` refreshed every 2 s with a 10 s key TTL); each replica sums the hash values when broadcasting `viewers`.
+
+**Alternatives considered.**
+- *Per-connection unbounded `mpsc` queue*: easy to write, but a single slow mobile client during a chat storm causes unbounded heap growth (OOM).
+- *Immediate viewer-count broadcast on every join/leave*: 1,000 viewers joining in 5 s triggers ~500,000 frames instead of ~2,000–3,000.
+- *Implementing Redis Pub/Sub multi-instance fan-out in MVP*: adds complexity and network hops with zero benefit on a single-node demo; keeping the design documented avoids YAGNI while keeping the architecture interview-ready.
+- *`ts-rs` codegen for WS types*: skipped to keep build/CI lean; a small hand-maintained `packages/contracts/ws-protocol.ts` mirrors `ws/protocol.rs`.
+
+**Consequences.**
+- (+) Bounded memory per connection and per room; slow consumers cannot degrade fast viewers or OOM the server.
+- (+) Sub-millisecond auth and zero-copy fan-out provide a clean, measurable comparison against the Node.js `ws` baseline in M6.
+- (−) Chat history disappears on edge restart (acceptable for MVP; persistence via Redis Streams → Postgres is a clean stretch goal).
+- (−) Single-instance hub until Redis Pub/Sub fan-out is enabled.
+
+**Interview notes (VI).**
+- *Làm sao bảo vệ RAM khi hàng nghìn người xem và có client mạng yếu (slow consumer)?* → Ba lớp bảo vệ: (1) thu nhỏ `read_buffer_size` xuống 4 KB, `write_buffer_size = 0`, giới hạn frame tối đa 2 KB; (2) broadcast channel có dung lượng cố định (256) kết hợp **serialize 1 lần bằng `Utf8Bytes` zero-copy** để không nhân bản chuỗi JSON; (3) gửi có `send_timeout` và đếm `lag_strikes` (`RecvError::Lagged`) — client chậm bị ngắt kết nối ngay thay vì phình RAM.
+- *Tại sao gộp viewer count mỗi 2 giây thay vì cập nhật ngay khi có người vào/ra?* → Nếu 1.000 người cùng vào lúc bắt đầu live, gửi ngay mỗi lần join sẽ tạo bão $O(N^2)$ (~500.000 frame). Coalesce mỗi 2s giảm xuống chỉ còn 1 lần broadcast/tick (~1.000 frame).
+- *Tại sao Rust tự verify JWT thay vì gọi Control Plane?* → HS256 verify hoàn toàn stateless bằng shared secret (tốn vài micro-giây), tránh thêm network round-trip vào đường nóng WebSocket và giúp khách chưa đăng nhập vẫn xem + đọc chat bình thường.
+- *Nếu 1 instance Rust không đủ tải thì scale ngang thế nào?* → Chạy nhiều replica `edge` sau Load Balancer, đồng bộ chat giữa các node qua Redis Pub/Sub `chat:{slug}`, và lưu số viewer cục bộ từng node vào Redis Hash `viewers:{slug}` (`instanceId -> count`, có TTL) rồi cộng tổng mỗi 2s. MVP chưa code phần này để tránh YAGNI.
 
 ## ADR-006 — Benchmark methodology: Rust hub vs Node.js `ws`
 
