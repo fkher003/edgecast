@@ -8,6 +8,7 @@ export interface AppConfig {
   internalApiSecret: string;
   cookieSecure: boolean;
   corsOrigin: string;
+  edgeEventsStream: string;
 }
 
 export function loadConfig(): AppConfig {
@@ -29,5 +30,6 @@ export function loadConfig(): AppConfig {
       process.env.INTERNAL_API_SECRET ?? 'dev_internal_shared_secret_change_me',
     cookieSecure: process.env.COOKIE_SECURE === 'true',
     corsOrigin: process.env.CORS_ORIGIN ?? 'http://localhost:3000',
+    edgeEventsStream: process.env.EDGE_EVENTS_STREAM ?? 'edge:events',
   };
 }

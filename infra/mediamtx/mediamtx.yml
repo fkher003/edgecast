@@ -1,21 +1,20 @@
-# MediaMTX config for EdgeCast (M0).
+# MediaMTX config for EdgeCast (M2+).
 # Only keys we care about are set; everything else falls back to MediaMTX defaults.
-# M0: auth is permissive (internal users). M2 switches to `authMethod: http` -> Rust edge hook.
+# Publish requests are authenticated by the Rust edge HTTP hook (fail-closed).
+# Override `authHTTPAddress` via env `MTX_AUTHHTTPADDRESS` in docker-compose.yml
+# (e.g. http://host.docker.internal:8080/hooks/mediamtx/auth for host dev,
+#  or   http://edge:8080/hooks/mediamtx/auth when edge runs in Docker).
 
 logLevel: info
 logDestinations: [stdout]
 
-# ---- Auth (M0: open publish/read; API/metrics open but the ports are bound to 127.0.0.1 in compose) ----
-authMethod: internal
-authInternalUsers:
-  - user: any
-    pass:
-    ips: []
-    permissions:
-      - action: publish
-      - action: read
-      - action: api
-      - action: metrics
+# ---- Auth: HTTP webhook -> Rust edge (only publish hits the hook) ----
+authMethod: http
+authHTTPAddress: http://host.docker.internal:8080/hooks/mediamtx/auth
+authHTTPExclude:
+  - action: api
+  - action: metrics
+  - action: read # public LL-HLS playback bypasses the hook
 
 # ---- Control API & Prometheus metrics (telemetry source for the Rust edge) ----
 api: yes

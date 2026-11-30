@@ -9,6 +9,7 @@ import { HealthController } from './health/health.controller';
 import { InternalModule } from './internal/internal.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { RedisModule } from './redis/redis.module';
+import { SessionsModule } from './sessions/sessions.module';
 import { StreamKeysModule } from './stream-keys/stream-keys.module';
 
 @Module({
@@ -29,6 +30,7 @@ import { StreamKeysModule } from './stream-keys/stream-keys.module';
     AuthModule,
     ChannelsModule,
     StreamKeysModule,
+    SessionsModule,
     InternalModule,
   ],
   controllers: [HealthController],

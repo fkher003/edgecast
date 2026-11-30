@@ -3,11 +3,13 @@ const TEST_DB_URL =
   process.env.TEST_DATABASE_URL ??
   'postgresql://edgecast:edgecast@127.0.0.1:5432/edgecast_test?schema=public';
 const INTERNAL_SECRET = 'test_internal_secret_12345';
+const E2E_EVENTS_STREAM = 'edge:events:e2e';
 
 process.env.DATABASE_URL = TEST_DB_URL;
 process.env.REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 process.env.INTERNAL_API_SECRET = INTERNAL_SECRET;
 process.env.JWT_ACCESS_SECRET = 'test_jwt_secret_for_e2e_only_32chars';
+process.env.EDGE_EVENTS_STREAM = E2E_EVENTS_STREAM;
 
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -71,6 +73,7 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
       await redis.deleteStreamKeys(Array.from(createdKeyHashes));
       createdKeyHashes.clear();
     }
+    await redis.client.del(E2E_EVENTS_STREAM);
     await app.close();
   });
 
@@ -363,6 +366,85 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
         .set(INTERNAL_SECRET_HEADER, INTERNAL_SECRET)
         .send({ keyHash: hash2 })
         .expect(404);
+    });
+  });
+
+  describe('Redis Streams lifecycle consumer (edge:events -> stream_sessions)', () => {
+    it('consumes session.started idempotently and updates endedAt/ingestBytes on session.ended', async () => {
+      const reg = await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'lifecycle@example.com',
+          password: 'Password123!',
+          displayName: 'Lifecycle',
+          slug: 'life-chan',
+        })
+        .expect(201);
+
+      const token: string = reg.body.accessToken;
+      const sourceId = 'rtmp-source-uuid-001';
+
+      // Emit duplicate session.started events to verify idempotency
+      for (let i = 0; i < 2; i++) {
+        await redis.client.xadd(
+          E2E_EVENTS_STREAM,
+          '*',
+          'type',
+          'session.started',
+          'slug',
+          'life-chan',
+          'sourceId',
+          sourceId,
+          'ts',
+          '2026-11-30T12:00:00.000Z',
+        );
+      }
+
+      // Poll briefly until consumer processes the stream entry
+      let sessions: Array<{ mediamtxSourceId: string; endedAt: string | null; ingestBytes: number }> = [];
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const res = await request(app.getHttpServer())
+          .get('/channels/me/sessions')
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200);
+        sessions = res.body;
+        if (sessions.length === 1) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0].mediamtxSourceId).toBe(sourceId);
+      expect(sessions[0].endedAt).toBeNull();
+
+      // Emit session.ended
+      await redis.client.xadd(
+        E2E_EVENTS_STREAM,
+        '*',
+        'type',
+        'session.ended',
+        'slug',
+        'life-chan',
+        'sourceId',
+        sourceId,
+        'ingestBytes',
+        '9876543',
+        'ts',
+        '2026-11-30T12:02:00.000Z',
+      );
+
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const res = await request(app.getHttpServer())
+          .get('/channels/me/sessions')
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200);
+        sessions = res.body;
+        if (sessions[0]?.endedAt) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0].endedAt).toBe('2026-11-30T12:02:00.000Z');
+      expect(sessions[0].ingestBytes).toBe(9876543);
     });
   });
 });

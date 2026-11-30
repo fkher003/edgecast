@@ -11,7 +11,7 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 | [001](#adr-001--hybrid-architecture-nodejs-control-plane--rust-edge) | Hybrid architecture: Node.js control plane + Rust edge | Accepted |
 | [002](#adr-002--mediamtx-as-a-passthrough-media-layer--telemetry-source) | MediaMTX as a passthrough media layer + telemetry source | Accepted |
 | [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Accepted |
-| [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Planned (M2) |
+| [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Accepted |
 | [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Planned (M3) |
 | [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
 | [007](#adr-007--testing-strategy-on-windows--wsl2) | Testing strategy on Windows + WSL2 | Accepted |
@@ -88,16 +88,16 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 ## ADR-003 — Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook
 
-**Status:** Accepted (M1 — Control Plane implemented; M2 wires the Rust edge hook and MediaMTX kick)
+**Status:** Accepted (M1–M2 — Control Plane, Rust Edge HTTP hook, and MediaMTX kick all implemented and verified end-to-end)
 
 **Context.** Stream keys authenticate RTMP publishers (OBS / FFmpeg) at connection time. Unlike user passwords (chosen by humans, low entropy, checked rarely at login), stream keys are machine-generated high-entropy secrets checked on the ingest hot path and potentially leaked if a streamer accidentally shows their OBS screen.
 
 **Decision.**
 - **Format & display:** `live_` + Base62-encoded 32 random bytes (~256 bits of entropy). Plaintext is returned **once** on creation/rotation and never stored. Listings only expose a 12-character `keyPrefix` (`live_xxxxxxx`).
 - **Hashing:** Store lowercase 64-char **SHA-256 hex** (`stream_keys.key_hash`, unique index) — *not* Argon2/bcrypt. User passwords still use `argon2id`.
-- **Write-through Redis cache:** Creating or rotating a key writes `sk:{sha256hex} -> {"channelId","slug"}` to Redis. Revoking or rotating immediately deletes `sk:{oldHash}` from Redis and publishes `{"type":"key.revoked","channelId","slug","revokedAt"}` on Redis pub/sub channel `edge:control` so the Rust edge engine can kick any active RTMP connection via MediaMTX's Control API.
+- **Write-through Redis cache:** Creating or rotating a key writes `sk:{sha256hex} -> {"channelId","slug"}` to Redis. Revoking or rotating immediately deletes `sk:{oldHash}` from Redis and publishes `{"type":"key.revoked","channelId","slug","revokedAt"}` on Redis pub/sub channel `edge:control` so the Rust edge engine kicks active RTMP publishers via MediaMTX's verified `POST /v3/rtmpconns/kick/{id}` route (end-to-end rotate-to-kick measured at **196 ms** in M2).
 - **Cache-miss fallback:** `POST /internal/stream-keys/verify` (guarded by a shared secret compared with `crypto.timingSafeEqual`, only exposed inside the Compose network) verifies `keyHash` (and optional `slug`) against PostgreSQL, repopulates `sk:{hash}` on hit, and updates `lastUsedAt`.
-- **Slug binding & fail-closed:** On publish (`rtmp://host:1935/live/<slug>?key=live_...`), the Rust hook verifies that the key's `slug` matches the path `<slug>` (channel A's key cannot hijack channel B) and fails **closed** (HTTP 401/503 → publish denied) if Redis/Control Plane times out.
+- **Slug binding & fail-closed:** On publish (`rtmp://host:1935/live/<slug>?key=live_...`), the Rust hook verifies that the key's `slug` matches the path `<slug>` (channel A's key cannot hijack channel B) and fails **closed** (HTTP `503` on upstream timeout/5xx → MediaMTX denies any non-20x response). MediaMTX uses `MTX_AUTHHTTPADDRESS` env override so host dev (`http://host.docker.internal:8080/hooks/mediamtx/auth`) and container mode (`http://edge:8080/hooks/mediamtx/auth`) share the exact same config.
 
 **Alternatives considered.**
 - *Argon2/bcrypt for stream keys*: unnecessary CPU burn for a 256-bit CSPRNG secret, and salted KDFs prevent O(1) indexed lookup by hash (you would have to carry a separate key ID in the RTMP URL or scan all active keys).
@@ -117,7 +117,32 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 ## ADR-004 — Redis Streams as the Rust → Node boundary (single DB writer)
 
-**Status:** Planned (M2). Summary: Rust emits `session.started|ended` and `metrics.minute` to Stream `edge:events`; NestJS consumes with a consumer group (at-least-once) and writes idempotently. Chosen over Rust→Postgres (two writers, two migration owners) and over HTTP callbacks (no buffering/replay if Node is down).
+**Status:** Accepted (M2)
+
+**Context.** When a stream starts, stops, or accumulates minute-level bandwidth metrics, the Rust edge engine observes those transitions directly from MediaMTX, while PostgreSQL (`stream_sessions`, `session_metrics`) is owned and migrated by the NestJS + Prisma control plane. We need a reliable handoff from Rust to Node without coupling Rust to the database schema or losing events during brief Control Plane restarts.
+
+**Decision.**
+- **Single database writer:** Only NestJS (`control-plane`) connects to PostgreSQL. Rust never imports a Postgres driver or touches tables directly.
+- **Durable async handoff via Redis Streams:** Rust emits lifecycle events (`session.started`, `session.ended`, and in M4 `metrics.minute`) with `XADD edge:events * type ... slug ... sourceId ... ts ...`.
+- **Consumer group + idempotency:** NestJS runs an `EdgeEventsConsumer` on a dedicated `ioredis` duplicate connection (`XREADGROUP GROUP control-plane <consumer> BLOCK 1000 STREAMS edge:events >`) and only `XACK`s after PostgreSQL commits. Writes are **idempotent** via `stream_sessions.mediamtx_source_id` (`UNIQUE`): duplicate `session.started` events perform a no-op upsert, and `session.ended` preserves the original `ended_at` and keeps the highest `ingest_bytes`.
+- **Control channel (`edge:control`) stays Pub/Sub:** Unlike lifecycle events that must be persisted, `key.revoked` is an ephemeral real-time signal for currently running edge instances — fire-and-forget Redis Pub/Sub is the right fit because future publish attempts already fail against the evicted `sk:{hash}` cache.
+
+**Alternatives considered.**
+- *Rust writing directly to PostgreSQL (`sqlx`)*: fewer hops, but introduces two schema owners (Prisma migrations + Rust SQL queries), doubles connection pools, and violates service boundary clarity.
+- *Rust calling NestJS HTTP webhooks for `session.started`/`session.ended`*: simpler at first, but drops events if NestJS is restarting or slow unless we build our own retry queue inside Rust.
+- *Kafka / NATS JetStream*: great for high-throughput multi-team systems, unnecessary operational weight for a single-machine MVP when Redis 7 is already in the stack.
+
+**Consequences.**
+- (+) Clean ownership: Prisma is the single source of truth for PostgreSQL schema; Rust stays stateless and lightweight.
+- (+) At-least-once delivery with buffering across short Control Plane restarts, verified by e2e idempotency tests.
+- (−) Eventual consistency of ~1–2 s between stream start/stop and `stream_sessions` appearing in Postgres (acceptable for Studio history and dashboards).
+- (−) Requires a dedicated blocking Redis connection in Node for `XREADGROUP BLOCK` so normal REST commands are never blocked.
+
+**Interview notes (VI).**
+- *Tại sao không cho Rust ghi thẳng vào Postgres cho nhanh?* → Giữ nguyên tắc **single writer per database**: chỉ NestJS/Prisma quản lý schema và migration của Postgres, tránh 2 ngôn ngữ cùng sửa 1 bảng dẫn tới lệch schema hoặc tranh chấp connection pool.
+- *Tại sao chọn Redis Streams thay vì gọi HTTP callback hay Redis Pub/Sub cho lifecycle?* → Pub/Sub mất tin nếu Control Plane đang restart; HTTP callback thì phải tự viết cơ chế retry/buffer bên Rust. Redis Streams có sẵn consumer group (`XREADGROUP` + `XACK`) đảm bảo **at-least-once** mà không cần dựng thêm Kafka.
+- *Xử lý trùng lặp (duplicate delivery) thế nào?* → Dùng `mediamtx_source_id` (UUID mỗi phiên publish của MediaMTX) làm `UNIQUE` key và dùng `upsert` idempotent, nên nhận lại `session.started` nhiều lần vẫn chỉ có đúng 1 dòng trong `stream_sessions`.
+- *Tại sao `key.revoked` vẫn dùng Pub/Sub mà không dùng Streams?* → `key.revoked` là tín hiệu tức thời chỉ có ý nghĩa với publisher đang live tại thời điểm đó (còn publisher mới đã bị chặn ngay ở `sk:{hash}` rồi), nên Pub/Sub gọn và độ trễ cực thấp (~1 ms).
 
 ## ADR-005 — WebSocket backpressure, rate limiting and horizontal-scale path
 

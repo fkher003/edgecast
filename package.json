@@ -16,6 +16,7 @@
     "infra:reset": "docker compose down -v",
     "sim": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/simulate-stream.ps1",
     "spike:telemetry": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/spike/telemetry-spike.ps1",
+    "e2e:ingest": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-ingest.ps1",
     "rust:check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
     "lint": "npm run lint -w control-plane",
     "build": "npm run build -w control-plane",

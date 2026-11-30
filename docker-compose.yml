@@ -38,6 +38,11 @@ services:
     # -ffmpeg variant = alpine base: has a shell + wget for the healthcheck, and ffmpeg for the simulator.
     image: *ffmpeg-image
     restart: unless-stopped
+    environment:
+      # Override with http://edge:8080/hooks/mediamtx/auth when running edge inside Compose
+      MTX_AUTHHTTPADDRESS: ${MTX_AUTHHTTPADDRESS:-http://host.docker.internal:8080/hooks/mediamtx/auth}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./infra/mediamtx/mediamtx.yml:/mediamtx.yml:ro
     ports:
