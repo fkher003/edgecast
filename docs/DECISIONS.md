@@ -10,7 +10,7 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 |---|---|---|
 | [001](#adr-001--hybrid-architecture-nodejs-control-plane--rust-edge) | Hybrid architecture: Node.js control plane + Rust edge | Accepted |
 | [002](#adr-002--mediamtx-as-a-passthrough-media-layer--telemetry-source) | MediaMTX as a passthrough media layer + telemetry source | Accepted |
-| [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Planned (M1–M2) |
+| [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Accepted |
 | [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Planned (M2) |
 | [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Planned (M3) |
 | [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
@@ -88,8 +88,32 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 ## ADR-003 — Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook
 
-**Status:** Planned (M1–M2). Summary of the intended decision:
-stream key = `live_` + 32 random bytes (base62), shown exactly once; DB stores SHA-256 (high-entropy secret → no need for a slow KDF like argon2; enables O(1) indexed lookup). Redis `sk:{hash}` write-through cache. MediaMTX `authMethod: http` → Rust hook checks key ↔ slug match, fails **closed** on timeout. Rotating a key while live publishes `key.revoked` → Rust kicks the RTMP connection via MediaMTX API.
+**Status:** Accepted (M1 — Control Plane implemented; M2 wires the Rust edge hook and MediaMTX kick)
+
+**Context.** Stream keys authenticate RTMP publishers (OBS / FFmpeg) at connection time. Unlike user passwords (chosen by humans, low entropy, checked rarely at login), stream keys are machine-generated high-entropy secrets checked on the ingest hot path and potentially leaked if a streamer accidentally shows their OBS screen.
+
+**Decision.**
+- **Format & display:** `live_` + Base62-encoded 32 random bytes (~256 bits of entropy). Plaintext is returned **once** on creation/rotation and never stored. Listings only expose a 12-character `keyPrefix` (`live_xxxxxxx`).
+- **Hashing:** Store lowercase 64-char **SHA-256 hex** (`stream_keys.key_hash`, unique index) — *not* Argon2/bcrypt. User passwords still use `argon2id`.
+- **Write-through Redis cache:** Creating or rotating a key writes `sk:{sha256hex} -> {"channelId","slug"}` to Redis. Revoking or rotating immediately deletes `sk:{oldHash}` from Redis and publishes `{"type":"key.revoked","channelId","slug","revokedAt"}` on Redis pub/sub channel `edge:control` so the Rust edge engine can kick any active RTMP connection via MediaMTX's Control API.
+- **Cache-miss fallback:** `POST /internal/stream-keys/verify` (guarded by a shared secret compared with `crypto.timingSafeEqual`, only exposed inside the Compose network) verifies `keyHash` (and optional `slug`) against PostgreSQL, repopulates `sk:{hash}` on hit, and updates `lastUsedAt`.
+- **Slug binding & fail-closed:** On publish (`rtmp://host:1935/live/<slug>?key=live_...`), the Rust hook verifies that the key's `slug` matches the path `<slug>` (channel A's key cannot hijack channel B) and fails **closed** (HTTP 401/503 → publish denied) if Redis/Control Plane times out.
+
+**Alternatives considered.**
+- *Argon2/bcrypt for stream keys*: unnecessary CPU burn for a 256-bit CSPRNG secret, and salted KDFs prevent O(1) indexed lookup by hash (you would have to carry a separate key ID in the RTMP URL or scan all active keys).
+- *Storing plaintext/encrypted stream keys so streamers can "reveal" them later*: widens blast radius if the DB leaks; industry practice (Stripe API keys, GitHub PATs, Twitch rotate-only keys) is show-once + instant rotate.
+- *Letting MediaMTX call NestJS directly*: works at low scale, but puts Node/Postgres directly on the media hot path and bypasses our Rust edge layer.
+
+**Consequences.**
+- (+) O(1) lookup in both Redis (`GET sk:{hash}`) and Postgres (`UNIQUE(key_hash)`), sub-millisecond cache hits.
+- (+) DB dump reveals zero usable stream keys; revoking/rotating takes effect immediately even for an already-live RTMP connection.
+- (−) Streamers cannot "re-view" a forgotten key — they must rotate it (good security trade-off).
+- (−) If Redis is temporarily unreachable after a rotate, an old key could linger until Redis reconnects; mitigated by DB-first transaction + short timeouts + fail-closed hook.
+
+**Interview notes (VI).**
+- *Tại sao mật khẩu dùng Argon2 còn stream key lại dùng SHA-256?* → Mật khẩu do người dùng đặt (entropy thấp, dễ brute-force/dictionary) nên bắt buộc dùng KDF chậm có salt như Argon2id. Stream key sinh từ 32 byte ngẫu nhiên (256-bit entropy) không thể brute-force; dùng SHA-256 không salt cho phép tra cứu **O(1)** trực tiếp qua `GET sk:{hash}` trên Redis và unique index trên Postgres.
+- *Nếu lộ stream key khi đang live thì xử lý sao?* → Bấm Rotate trong Studio: Node đánh dấu `revoked_at` trong DB, xóa `sk:{old}` trên Redis và bắn sự kiện `key.revoked` qua Redis pub/sub `edge:control` để Rust Edge gọi API `kick` của MediaMTX ngắt kết nối RTMP ngay lập tức.
+- *Làm sao ngăn kênh A dùng key của mình phát đè lên kênh B?* → Hook xác thực luôn kiểm tra `slug` gắn với stream key phải trùng khớp với `path` (`live/<slug>`) trên MediaMTX.
 
 ## ADR-004 — Redis Streams as the Rust → Node boundary (single DB writer)
 

@@ -1,0 +1,97 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String         @id @default(uuid()) @db.Uuid
+  email         String         @unique @db.VarChar(255)
+  passwordHash  String         @map("password_hash")
+  displayName   String         @map("display_name") @db.VarChar(80)
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt     DateTime       @updatedAt @map("updated_at") @db.Timestamptz()
+  channel       Channel?
+  refreshTokens RefreshToken[]
+
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz()
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz()
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Channel {
+  id        String          @id @default(uuid()) @db.Uuid
+  ownerId   String          @unique @map("owner_id") @db.Uuid
+  slug      String          @unique @db.VarChar(32)
+  title     String          @db.VarChar(120)
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt DateTime        @updatedAt @map("updated_at") @db.Timestamptz()
+
+  owner      User            @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  streamKeys StreamKey[]
+  sessions   StreamSession[]
+
+  @@map("channels")
+}
+
+model StreamKey {
+  id         String    @id @default(uuid()) @db.Uuid
+  channelId  String    @map("channel_id") @db.Uuid
+  keyHash    String    @unique @map("key_hash") @db.VarChar(64)
+  keyPrefix  String    @map("key_prefix") @db.VarChar(24)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz()
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz()
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([channelId])
+  @@map("stream_keys")
+}
+
+model StreamSession {
+  id                String          @id @default(uuid()) @db.Uuid
+  channelId         String          @map("channel_id") @db.Uuid
+  mediamtxSourceId  String?         @unique @map("mediamtx_source_id") @db.VarChar(128)
+  startedAt         DateTime        @default(now()) @map("started_at") @db.Timestamptz()
+  endedAt           DateTime?       @map("ended_at") @db.Timestamptz()
+  peakViewers       Int             @default(0) @map("peak_viewers")
+  ingestBytes       BigInt          @default(0) @map("ingest_bytes")
+  egressBytes       BigInt          @default(0) @map("egress_bytes")
+  estCostCdnUsd     Decimal         @default(0) @map("est_cost_cdn_usd") @db.Decimal(12, 6)
+  estCostSelfhostUsd Decimal        @default(0) @map("est_cost_selfhost_usd") @db.Decimal(12, 6)
+
+  channel Channel         @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  metrics SessionMetric[]
+
+  @@index([channelId, startedAt(sort: Desc)])
+  @@map("stream_sessions")
+}
+
+model SessionMetric {
+  sessionId   String   @map("session_id") @db.Uuid
+  minute      DateTime @db.Timestamptz()
+  ingestBytes BigInt   @default(0) @map("ingest_bytes")
+  egressBytes BigInt   @default(0) @map("egress_bytes")
+  viewers     Int      @default(0)
+
+  session StreamSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@id([sessionId, minute])
+  @@map("session_metrics")
+}

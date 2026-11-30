@@ -27,4 +27,18 @@ jobs:
       # Integration tests that need Redis/MediaMTX are #[ignore]d and run locally against docker compose.
       - run: cargo test --workspace
 
-  # node (lint + unit tests) job is added in M1 together with apps/control-plane.
+  control-plane:
+    name: control-plane (lint, build, unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run prisma:generate -w control-plane
+      - run: npm run lint -w control-plane
+      - run: npm run build -w control-plane
+      # E2E tests against PostgreSQL/Redis run locally via `npm run test:e2e -w control-plane`.
+      - run: npm run test -w control-plane

@@ -1,0 +1,368 @@
+// Point Prisma and ConfigModule at the dedicated test DB before importing AppModule.
+const TEST_DB_URL =
+  process.env.TEST_DATABASE_URL ??
+  'postgresql://edgecast:edgecast@127.0.0.1:5432/edgecast_test?schema=public';
+const INTERNAL_SECRET = 'test_internal_secret_12345';
+
+process.env.DATABASE_URL = TEST_DB_URL;
+process.env.REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
+process.env.INTERNAL_API_SECRET = INTERNAL_SECRET;
+process.env.JWT_ACCESS_SECRET = 'test_jwt_secret_for_e2e_only_32chars';
+
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import Redis from 'ioredis';
+import request from 'supertest';
+import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/app.setup';
+import { REFRESH_COOKIE_NAME } from '../src/auth/auth.types';
+import { INTERNAL_SECRET_HEADER } from '../src/internal/internal-secret.guard';
+import { PrismaService } from '../src/prisma/prisma.service';
+import {
+  EDGE_CONTROL_CHANNEL,
+  KeyRevokedEvent,
+  RedisService,
+  streamKeyRedisKey,
+} from '../src/redis/redis.service';
+import { hashStreamKey } from '../src/stream-keys/stream-key.crypto';
+
+function extractCookie(setCookieHeader: string[] | string | undefined, name: string): string {
+  const headers = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : setCookieHeader
+      ? [setCookieHeader]
+      : [];
+  const found = headers.find((c) => c.startsWith(`${name}=`));
+  if (!found) throw new Error(`Cookie ${name} not found in Set-Cookie header`);
+  return found.split(';')[0];
+}
+
+describe('Control Plane (e2e against edgecast_test + Redis)', () => {
+  let app: INestApplication;
+  let prisma: PrismaService;
+  let redis: RedisService;
+  const createdKeyHashes = new Set<string>();
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    app = moduleRef.createNestApplication();
+    configureApp(app);
+    await app.init();
+
+    prisma = app.get(PrismaService);
+    redis = app.get(RedisService);
+  });
+
+  beforeEach(async () => {
+    // Clean DB state between tests (cascades to refresh_tokens, channels, stream_keys, sessions)
+    await prisma.user.deleteMany();
+    if (createdKeyHashes.size > 0) {
+      await redis.deleteStreamKeys(Array.from(createdKeyHashes));
+      createdKeyHashes.clear();
+    }
+  });
+
+  afterAll(async () => {
+    await prisma.user.deleteMany();
+    if (createdKeyHashes.size > 0) {
+      await redis.deleteStreamKeys(Array.from(createdKeyHashes));
+      createdKeyHashes.clear();
+    }
+    await app.close();
+  });
+
+  it('GET /healthz reports PostgreSQL and Redis ok', async () => {
+    const res = await request(app.getHttpServer()).get('/healthz').expect(200);
+    expect(res.body).toEqual({ status: 'ok', postgres: 'ok', redis: 'ok' });
+  });
+
+  it('GET /docs-json serves Swagger OpenAPI document', async () => {
+    const res = await request(app.getHttpServer()).get('/docs-json').expect(200);
+    expect(res.body.info.title).toContain('EdgeCast');
+    expect(res.body.paths['/auth/login']).toBeDefined();
+    expect(res.body.paths['/channels/me/stream-keys']).toBeDefined();
+    expect(res.body.paths['/internal/stream-keys/verify']).toBeDefined();
+  });
+
+  describe('Auth & Channel flow', () => {
+    it('registers user + auto channel, rejects duplicate email (409) and duplicate slug (409)', async () => {
+      const reg = await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'Alice@Example.com',
+          password: 'Password123!',
+          displayName: 'Alice',
+          slug: 'alice-tv',
+        })
+        .expect(201);
+
+      expect(reg.body.accessToken).toEqual(expect.any(String));
+      expect(reg.body.user.email).toBe('alice@example.com');
+      expect(reg.body.channel.slug).toBe('alice-tv');
+      expect(extractCookie(reg.headers['set-cookie'], REFRESH_COOKIE_NAME)).toContain(
+        `${REFRESH_COOKIE_NAME}=`,
+      );
+
+      // Duplicate email (case-insensitive) -> 409
+      await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'alice@example.com',
+          password: 'Password123!',
+          displayName: 'Alice 2',
+          slug: 'alice-two',
+        })
+        .expect(409);
+
+      // Duplicate slug -> 409
+      await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'bob@example.com',
+          password: 'Password123!',
+          displayName: 'Bob',
+          slug: 'alice-tv',
+        })
+        .expect(409);
+    });
+
+    it('logs in, accesses /auth/me, rotates refresh token, rejects revoked/expired refresh, logs out', async () => {
+      await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'bob@example.com',
+          password: 'Password123!',
+          displayName: 'Bob',
+          slug: 'bob-live',
+        })
+        .expect(201);
+
+      // Wrong password -> 401
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'bob@example.com', password: 'WrongPassword!' })
+        .expect(401);
+
+      const loginRes = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'bob@example.com', password: 'Password123!' })
+        .expect(200);
+
+      const accessToken: string = loginRes.body.accessToken;
+      const cookie1 = extractCookie(loginRes.headers['set-cookie'], REFRESH_COOKIE_NAME);
+
+      // Protected route requires valid Bearer token
+      await request(app.getHttpServer()).get('/auth/me').expect(401);
+      const meRes = await request(app.getHttpServer())
+        .get('/auth/me')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .expect(200);
+      expect(meRes.body.email).toBe('bob@example.com');
+      expect(meRes.body.channel.slug).toBe('bob-live');
+
+      // Refresh issues a fresh refresh cookie and revokes the old one
+      const refreshRes = await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Cookie', [cookie1])
+        .expect(200);
+      expect(refreshRes.body.accessToken).toEqual(expect.any(String));
+      const cookie2 = extractCookie(refreshRes.headers['set-cookie'], REFRESH_COOKIE_NAME);
+      expect(cookie2).not.toBe(cookie1);
+
+      // Old revoked refresh token -> 401
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Cookie', [cookie1])
+        .expect(401);
+
+      // Force-expire cookie2 in DB -> 401
+      await prisma.refreshToken.updateMany({
+        where: { revokedAt: null },
+        data: { expiresAt: new Date(Date.now() - 10_000) },
+      });
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Cookie', [cookie2])
+        .expect(401);
+
+      // Login again, then logout -> refresh fails with 401
+      const login2 = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: 'bob@example.com', password: 'Password123!' })
+        .expect(200);
+      const cookie3 = extractCookie(login2.headers['set-cookie'], REFRESH_COOKIE_NAME);
+
+      await request(app.getHttpServer())
+        .post('/auth/logout')
+        .set('Cookie', [cookie3])
+        .expect(204);
+
+      await request(app.getHttpServer())
+        .post('/auth/refresh')
+        .set('Cookie', [cookie3])
+        .expect(401);
+    });
+
+    it('updates own channel title and exposes public channel info by slug', async () => {
+      const reg = await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'carol@example.com',
+          password: 'Password123!',
+          displayName: 'Carol',
+          slug: 'carol-dev',
+        })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .patch('/channels/me')
+        .set('Authorization', `Bearer ${reg.body.accessToken}`)
+        .send({ title: 'Rust Live Coding' })
+        .expect(200);
+
+      const pub = await request(app.getHttpServer())
+        .get('/channels/carol-dev')
+        .expect(200);
+      expect(pub.body.title).toBe('Rust Live Coding');
+      expect(pub.body.ownerDisplayName).toBe('Carol');
+    });
+  });
+
+  describe('Stream Keys, Redis write-through & Internal Verify', () => {
+    it('creates, lists (prefix only), rotates (evicts old Redis key + publishes key.revoked), revokes, and verifies on cache miss', async () => {
+      const reg = await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'streamer@example.com',
+          password: 'Password123!',
+          displayName: 'Streamer',
+          slug: 'stream-one',
+        })
+        .expect(201);
+
+      const token: string = reg.body.accessToken;
+      const channelId: string = reg.body.channel.id;
+
+      // 1. Create stream key -> plaintext returned once, written to Redis sk:{hash}
+      const created = await request(app.getHttpServer())
+        .post('/channels/me/stream-keys')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(201);
+
+      const key1: string = created.body.key;
+      expect(key1).toMatch(/^live_[0-9A-Za-z]+$/);
+      const hash1 = hashStreamKey(key1);
+      createdKeyHashes.add(hash1);
+
+      const cached1 = await redis.getStreamKey(hash1);
+      expect(cached1).toEqual({ channelId, slug: 'stream-one' });
+
+      // 2. List never exposes plaintext or hash
+      const listRes = await request(app.getHttpServer())
+        .get('/channels/me/stream-keys')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+      expect(listRes.body).toHaveLength(1);
+      expect(listRes.body[0].keyPrefix).toBe(key1.slice(0, 12));
+      expect(listRes.body[0].key).toBeUndefined();
+      expect(listRes.body[0].keyHash).toBeUndefined();
+
+      // 3. Subscribe to edge:control before rotating to verify key.revoked pub/sub event
+      const sub = new Redis(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379');
+      const receivedEvents: KeyRevokedEvent[] = [];
+      await sub.subscribe(EDGE_CONTROL_CHANNEL);
+      sub.on('message', (_ch, msg) => {
+        receivedEvents.push(JSON.parse(msg) as KeyRevokedEvent);
+      });
+
+      const rotated = await request(app.getHttpServer())
+        .post('/channels/me/stream-keys/rotate')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+
+      const key2: string = rotated.body.key;
+      const key2Id: string = rotated.body.id;
+      const hash2 = hashStreamKey(key2);
+      createdKeyHashes.add(hash2);
+      expect(rotated.body.revokedCount).toBe(1);
+      expect(key2).not.toBe(key1);
+
+      // Old key evicted from Redis, new key cached
+      expect(await redis.getStreamKey(hash1)).toBeNull();
+      expect(await redis.getStreamKey(hash2)).toEqual({ channelId, slug: 'stream-one' });
+
+      // Wait briefly for Redis pub/sub delivery
+      await new Promise((r) => setTimeout(r, 100));
+      await sub.quit();
+      expect(receivedEvents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'key.revoked',
+            channelId,
+            slug: 'stream-one',
+          }),
+        ]),
+      );
+
+      // 4. Internal verify endpoint: auth guard checks
+      await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .send({ keyHash: hash2 })
+        .expect(401);
+
+      await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .set(INTERNAL_SECRET_HEADER, 'wrong-secret')
+        .send({ keyHash: hash2 })
+        .expect(401);
+
+      // Simulate Redis cache miss by deleting hash2, then call internal verify -> repopulates cache
+      await redis.client.del(streamKeyRedisKey(hash2));
+      expect(await redis.getStreamKey(hash2)).toBeNull();
+
+      const verified = await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .set(INTERNAL_SECRET_HEADER, INTERNAL_SECRET)
+        .send({ keyHash: hash2, slug: 'stream-one' })
+        .expect(200);
+
+      expect(verified.body).toEqual({
+        keyId: key2Id,
+        channelId,
+        slug: 'stream-one',
+      });
+      // Cache repopulated
+      expect(await redis.getStreamKey(hash2)).toEqual({ channelId, slug: 'stream-one' });
+
+      // Wrong slug -> 404
+      await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .set(INTERNAL_SECRET_HEADER, INTERNAL_SECRET)
+        .send({ keyHash: hash2, slug: 'other-channel' })
+        .expect(404);
+
+      // Revoked key (hash1) -> 404
+      await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .set(INTERNAL_SECRET_HEADER, INTERNAL_SECRET)
+        .send({ keyHash: hash1 })
+        .expect(404);
+
+      // 5. Explicit DELETE revoke removes hash2 from Redis and causes internal verify to return 404
+      await request(app.getHttpServer())
+        .delete(`/channels/me/stream-keys/${key2Id}`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+
+      expect(await redis.getStreamKey(hash2)).toBeNull();
+      await request(app.getHttpServer())
+        .post('/internal/stream-keys/verify')
+        .set(INTERNAL_SECRET_HEADER, INTERNAL_SECRET)
+        .send({ keyHash: hash2 })
+        .expect(404);
+    });
+  });
+});
