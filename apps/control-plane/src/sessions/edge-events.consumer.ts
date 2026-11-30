@@ -30,6 +30,18 @@ function parseBigIntSafe(raw: string | undefined): bigint {
   }
 }
 
+function parseIntSafe(raw: string | undefined): number {
+  if (!raw) return 0;
+  const val = parseInt(raw, 10);
+  return Number.isNaN(val) || val < 0 ? 0 : val;
+}
+
+function parseFloatSafe(raw: string | undefined): number {
+  if (!raw) return 0;
+  const val = parseFloat(raw);
+  return Number.isFinite(val) && val >= 0 ? val : 0;
+}
+
 type StreamReadResult = [string, [string, string[]][]][] | null;
 
 @Injectable()
@@ -91,10 +103,24 @@ export class EdgeEventsConsumer implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const ts = parseTimestamp(fields.ts);
-
     if (eventType === 'session.started') {
-      await this.sessionsService.handleSessionStarted({ slug, sourceId, ts });
+      await this.sessionsService.handleSessionStarted({
+        slug,
+        sourceId,
+        ts: parseTimestamp(fields.ts),
+      });
+      return;
+    }
+
+    if (eventType === 'metrics.minute') {
+      await this.sessionsService.handleMetricsMinute({
+        slug,
+        sourceId,
+        minute: parseTimestamp(fields.minute),
+        ingestBytes: parseBigIntSafe(fields.ingestBytes),
+        egressBytes: parseBigIntSafe(fields.egressBytes),
+        viewers: parseIntSafe(fields.viewers),
+      });
       return;
     }
 
@@ -103,12 +129,15 @@ export class EdgeEventsConsumer implements OnModuleInit, OnModuleDestroy {
         slug,
         sourceId,
         ingestBytes: parseBigIntSafe(fields.ingestBytes),
-        ts,
+        egressBytes: parseBigIntSafe(fields.egressBytes),
+        peakViewers: parseIntSafe(fields.peakViewers),
+        estCostCdnUsd: parseFloatSafe(fields.estCostCdnUsd),
+        estCostSelfhostUsd: parseFloatSafe(fields.estCostSelfhostUsd),
+        ts: parseTimestamp(fields.ts),
       });
       return;
     }
 
-    // Future event types (e.g. metrics.minute in M4) are acknowledged cleanly here.
     this.logger.debug(`Ignoring unhandled edge event type=${eventType}`);
   }
 

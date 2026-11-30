@@ -1,8 +1,9 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use edge::{
     AppState, build_router,
     config::EdgeConfig,
+    cost::CostEngine,
     lifecycle::run_lifecycle_poller,
     mediamtx::MediaMtxClient,
     revocation::run_revocation_listener,
@@ -34,6 +35,7 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
     let mediamtx = MediaMtxClient::new(config.mediamtx_api_url.clone());
     let ws_hub = WsHub::new(config.clone());
+    let cost_engine = Arc::new(CostEngine::load_or_embedded(&config.pricing_config_path));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -41,8 +43,11 @@ async fn main() -> anyhow::Result<()> {
         mediamtx.clone(),
         redis_conn.clone(),
         ws_hub.clone(),
+        cost_engine.clone(),
         config.edge_events_stream.clone(),
         config.poll_interval,
+        config.telemetry_interval,
+        config.metrics_flush_interval,
         shutdown_rx.clone(),
     ));
 
@@ -61,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         http,
         metrics_handle: Some(metrics_handle),
         ws_hub,
+        cost_engine,
         shutdown_rx,
     };
     let app = build_router(state);

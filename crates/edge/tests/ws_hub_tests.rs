@@ -4,6 +4,7 @@ use chrono::Utc;
 use edge::{
     AppState, build_router,
     config::EdgeConfig,
+    cost::CostEngine,
     ws::{
         hub::{WsHub, run_viewer_coalescer},
         protocol::{ChatEntry, JwtClaims, ServerMessage},
@@ -43,6 +44,7 @@ async fn spawn_test_server(mut config: EdgeConfig) -> TestServer {
         http: Client::new(),
         metrics_handle: None,
         ws_hub: hub.clone(),
+        cost_engine: Arc::new(CostEngine::embedded()),
         shutdown_rx,
     };
 

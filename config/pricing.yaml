@@ -1,0 +1,50 @@
+# EdgeCast reference bandwidth & server pricing profiles.
+# All cost figures shown by EdgeCast are ESTIMATES calculated from real measured MediaMTX egress bytes.
+# Verified date: 2026-11-30
+
+default_cdn_profile: aws_cloudfront_us_eu
+default_selfhost_profile: hetzner_eu_vps
+
+cdn_profiles:
+  aws_cloudfront_us_eu:
+    label: "AWS CloudFront (US/EU On-Demand)"
+    source: "https://aws.amazon.com/cloudfront/pricing/"
+    verified_at: "2026-11-30"
+    notes: "On-demand Data Transfer Out tiers for North America & Europe (marginal cost excluding 1 TB free tier)."
+    tiers:
+      - up_to_gb: 10000.0
+        price_per_gb_usd: 0.085
+      - up_to_gb: 50000.0
+        price_per_gb_usd: 0.080
+      - up_to_gb: 150000.0
+        price_per_gb_usd: 0.060
+      - up_to_gb: null
+        price_per_gb_usd: 0.040
+
+  bunny_cdn_eu_us:
+    label: "Budget CDN (Flat $0.01/GB reference)"
+    source: "https://bunny.net/pricing/"
+    verified_at: "2026-11-30"
+    notes: "Standard volume flat-rate reference for EU/NA zones."
+    tiers:
+      - up_to_gb: null
+        price_per_gb_usd: 0.010
+
+selfhost_profiles:
+  hetzner_eu_vps:
+    label: "Hetzner Cloud EU VPS (20 TB incl.)"
+    source: "https://www.hetzner.com/cloud/"
+    verified_at: "2026-11-30"
+    notes: "Mid-tier EU VPS (~$10/mo USD equiv), 20 TB outgoing traffic included, ~$1.10/TB (€1.00/TB) overage."
+    server_monthly_usd: 10.00
+    included_egress_tb: 20.0
+    overage_per_tb_usd: 1.10
+
+  hetzner_sg_vps:
+    label: "Hetzner Cloud Singapore VPS (1 TB incl.)"
+    source: "https://www.hetzner.com/cloud/"
+    verified_at: "2026-11-30"
+    notes: "APAC VPS (~$12/mo USD equiv), 1 TB outgoing traffic included, ~$8.00/TB (€7.40/TB) overage."
+    server_monthly_usd: 12.00
+    included_egress_tb: 1.0
+    overage_per_tb_usd: 8.00

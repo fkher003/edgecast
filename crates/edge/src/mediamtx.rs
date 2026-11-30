@@ -48,6 +48,15 @@ pub struct RtmpConnItem {
     pub state: String,
 }
 
+/// Verified in M0 spike on MediaMTX 1.21.4: `/v3/hlsmuxers/list` exposes true HTTP HLS egress bytes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlsMuxerItem {
+    pub path: String,
+    #[serde(default)]
+    pub bytes_sent: u64,
+}
+
 impl MediaMtxClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let http = Client::builder()
@@ -71,6 +80,13 @@ impl MediaMtxClient {
         let url = format!("{}/v3/rtmpconns/list", self.base_url);
         let res = self.http.get(url).send().await?.error_for_status()?;
         let parsed: ListResponse<RtmpConnItem> = res.json().await?;
+        Ok(parsed.items)
+    }
+
+    pub async fn list_hls_muxers(&self) -> anyhow::Result<Vec<HlsMuxerItem>> {
+        let url = format!("{}/v3/hlsmuxers/list", self.base_url);
+        let res = self.http.get(url).send().await?.error_for_status()?;
+        let parsed: ListResponse<HlsMuxerItem> = res.json().await?;
         Ok(parsed.items)
     }
 

@@ -1,5 +1,6 @@
 pub mod auth_hook;
 pub mod config;
+pub mod cost;
 pub mod lifecycle;
 pub mod mediamtx;
 pub mod revocation;
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
-use crate::{config::EdgeConfig, ws::hub::WsHub};
+use crate::{config::EdgeConfig, cost::CostEngine, ws::hub::WsHub};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,6 +29,7 @@ pub struct AppState {
     pub http: Client,
     pub metrics_handle: Option<PrometheusHandle>,
     pub ws_hub: Arc<WsHub>,
+    pub cost_engine: Arc<CostEngine>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -35,6 +37,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_endpoint))
+        .route("/pricing", get(pricing_endpoint))
         .route(
             "/hooks/mediamtx/auth",
             post(auth_hook::handle_mediamtx_auth),
@@ -52,6 +55,10 @@ async fn healthz(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "wsConnections": state.ws_hub.active_connections(),
     }))
+}
+
+async fn pricing_endpoint(State(state): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(state.cost_engine.pricing_config()).unwrap_or_else(|_| json!({})))
 }
 
 async fn metrics_endpoint(State(state): State<AppState>) -> String {

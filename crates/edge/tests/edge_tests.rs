@@ -10,6 +10,7 @@ use edge::{
     auth_hook::{CachedStreamKey, INTERNAL_SECRET_HEADER, sha256_hex},
     build_router,
     config::EdgeConfig,
+    cost::CostEngine,
     lifecycle::{SessionEvent, emit_session_event},
     mediamtx::MediaMtxClient,
     revocation::handle_control_payload,
@@ -18,6 +19,7 @@ use edge::{
 use redis::AsyncCommands;
 use reqwest::Client;
 use serde_json::json;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tower::ServiceExt;
 use wiremock::{
@@ -51,6 +53,7 @@ fn make_state(config: EdgeConfig, redis: Option<redis::aio::ConnectionManager>) 
         http: Client::new(),
         metrics_handle: None,
         ws_hub,
+        cost_engine: Arc::new(CostEngine::embedded()),
         shutdown_rx,
     }
 }

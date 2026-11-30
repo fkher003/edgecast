@@ -15,6 +15,7 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 | [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Accepted |
 | [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
 | [007](#adr-007--testing-strategy-on-windows--wsl2) | Testing strategy on Windows + WSL2 | Accepted |
+| [008](#adr-008--transparent-cost-model--configpricingyaml) | Transparent cost model & `config/pricing.yaml` | Accepted |
 
 ---
 
@@ -209,3 +210,33 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 **Interview notes (VI).**
 - *Sao không dùng Testcontainers?* → Trên Windows/WSL2 chậm và dễ lỗi; dùng service Compose sẵn có + DB test riêng cho tốc độ và ổn định. Trên Linux CI hoàn toàn có thể chuyển sang Testcontainers nếu cần cô lập mạnh hơn.
+
+---
+
+## ADR-008 — Transparent cost model & `config/pricing.yaml`
+
+**Status:** Accepted (M4)
+
+**Context.** One of EdgeCast's core differentiators is making live streaming bandwidth cost visible in real time (comparing Cloud CDN pay-per-GB against self-hosted VPS economics). Hard-coding arbitrary dollar rates in source code would make the dashboard misleading and hard to audit; conversely, billing-grade per-request log aggregation is overkill for an MVP.
+
+**Decision.**
+- **Real bytes, transparent pricing config:** Measured ingest (`paths[].bytesReceived`) and HTTP HLS egress (`hlsmuxers[].bytesSent`, chosen via the M0 spike in ADR-002) are real counters polled from MediaMTX. Pricing profiles live in [`config/pricing.yaml`](../config/pricing.yaml) (also embedded as fallback and exposed at `GET /pricing`) with explicit public source URLs and `verified_at` dates (`2026-11-30`). All UI/API figures are labeled **estimated**.
+- **Safe counter-reset accounting:** Because `hlsAlwaysRemux: no` destroys idle HLS muxers, `hlsmuxers[].bytesSent` resets to `0` when viewers return. The Rust tracker uses `monotonic_delta(prev, current)` (treating `current < prev` as a reset with delta `current`) so cumulative session egress never underflows or loses bytes.
+- **Formulas (decimal GB, $10^9$ bytes = 1 GB, matching CDN/VPS billing):**
+  - **Cloud CDN (tiered):** integrates across cumulative GB tiers (e.g., AWS CloudFront US/EU on-demand: \$0.085/GB first 10 TB, \$0.080/GB next 40 TB, \$0.060/GB next 100 TB, \$0.040/GB above; plus a flat \$0.01/GB budget CDN reference).
+  - **Self-host VPS:** amortizes monthly compute over 730 h/month plus bandwidth overage above the included monthly TB allowance (e.g., Hetzner Cloud EU: \$10/mo with 20 TB included and \$1.10/TB overage; Hetzner Singapore: \$12/mo with 1 TB included and \$8.00/TB overage).
+- **Live push + durable time-series:** Rust broadcasts `telemetry` over WebSocket every 2 s to viewers/studio, emits `metrics.minute` to Redis Streams every 60 s (`EDGE_METRICS_FLUSH_SEC`) for idempotent upsert into `session_metrics`, and finalizes `ingestBytes`, `egressBytes`, `peakViewers`, `estCostCdnUsd`, `estCostSelfhostUsd` on `session.ended`. `GET /sessions/:id/metrics` verifies JWT + channel ownership (`403` on cross-channel IDOR).
+
+**Alternatives considered.**
+- *Fetching live provider pricing APIs (AWS Price List API)*: huge JSON payloads, frequent format changes, unnecessary runtime dependency.
+- *Billing-grade HTTP proxy byte counting*: highest accuracy per viewer, deferred to stretch goal "Rust HLS edge cache".
+
+**Consequences.**
+- (+) Anyone can edit `config/pricing.yaml` to model their own cloud/VPS contract without recompiling; unit tests verify tiered math against hand calculations.
+- (+) Regional nuance (EU 20 TB cheap vs APAC 1 TB expensive) is explicit instead of hidden behind a single "self-host is always free" claim.
+- (−) Polled counters are sampled every 1–2 s and do not include TCP/TLS handshake overhead (~3–5%); clearly disclosed as estimates.
+
+**Interview notes (VI).**
+- *Con số chi phí trên dashboard là thật hay giả lập?* → **Bytes băng thông là số đo thật** từ MediaMTX (`paths[].bytesReceived` và `hlsmuxers[].bytesSent`), còn **đơn giá \$/GB là ước tính** lấy từ `config/pricing.yaml` (có nguồn AWS CloudFront, Hetzner và ngày tra cứu cụ thể), hiển thị rõ chữ "estimated".
+- *Xử lý sao khi HLS muxer tự tắt (`hlsAlwaysRemux: no`) rồi mở lại khiến bộ đếm bytes quay về 0?* → Dùng hàm `monotonic_delta`: nếu `current < prev` (hoặc muxer biến mất rồi xuất hiện lại) thì lấy luôn `delta = current`, đảm bảo tổng egress tích lũy của phiên không bao giờ bị âm (underflow) hay mất dữ liệu.
+- *Tại sao có cả profile Hetzner EU và Hetzner Singapore?* → Để minh bạch thực tế hạ tầng: ở EU băng thông VPS rất rẻ (20 TB miễn phí, overage ~\$1.1/TB), nhưng ở APAC (Singapore) băng thông đắt hơn nhiều (1 TB miễn phí, overage ~\$8/TB) — cho thấy tư duy đánh giá trade-off thực tế khi chọn tự host vs CDN.

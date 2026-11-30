@@ -369,8 +369,8 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
     });
   });
 
-  describe('Redis Streams lifecycle consumer (edge:events -> stream_sessions)', () => {
-    it('consumes session.started idempotently and updates endedAt/ingestBytes on session.ended', async () => {
+  describe('Redis Streams lifecycle consumer (edge:events -> stream_sessions & session_metrics)', () => {
+    it('consumes session.started + metrics.minute idempotently, finalizes costs on session.ended, and enforces IDOR protection on /sessions/:id/metrics', async () => {
       const reg = await request(app.getHttpServer())
         .post('/auth/register')
         .send({
@@ -381,7 +381,18 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
         })
         .expect(201);
 
+      const otherReg = await request(app.getHttpServer())
+        .post('/auth/register')
+        .send({
+          email: 'intruder@example.com',
+          password: 'Password123!',
+          displayName: 'Intruder',
+          slug: 'other-chan',
+        })
+        .expect(201);
+
       const token: string = reg.body.accessToken;
+      const otherToken: string = otherReg.body.accessToken;
       const sourceId = 'rtmp-source-uuid-001';
 
       // Emit duplicate session.started events to verify idempotency
@@ -400,23 +411,56 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
         );
       }
 
-      // Poll briefly until consumer processes the stream entry
-      let sessions: Array<{ mediamtxSourceId: string; endedAt: string | null; ingestBytes: number }> = [];
-      for (let attempt = 0; attempt < 20; attempt++) {
+      // Emit duplicate metrics.minute events for the exact same bucket -> must stay 1 row
+      for (let i = 0; i < 2; i++) {
+        await redis.client.xadd(
+          E2E_EVENTS_STREAM,
+          '*',
+          'type',
+          'metrics.minute',
+          'slug',
+          'life-chan',
+          'sourceId',
+          sourceId,
+          'minute',
+          '2026-11-30T12:01:00.000Z',
+          'ingestBytes',
+          '18750000',
+          'egressBytes',
+          '56250000',
+          'viewers',
+          '3',
+        );
+      }
+
+      // Poll until consumer persists session + metric
+      let sessions: Array<{
+        id: string;
+        mediamtxSourceId: string;
+        endedAt: string | null;
+        ingestBytes: number;
+        egressBytes: number;
+        peakViewers: number;
+        estCostCdnUsd: number;
+        estCostSelfhostUsd: number;
+      }> = [];
+      for (let attempt = 0; attempt < 25; attempt++) {
         const res = await request(app.getHttpServer())
           .get('/channels/me/sessions')
           .set('Authorization', `Bearer ${token}`)
           .expect(200);
         sessions = res.body;
-        if (sessions.length === 1) break;
+        if (sessions.length === 1 && sessions[0].peakViewers === 3) break;
         await new Promise((r) => setTimeout(r, 100));
       }
 
       expect(sessions).toHaveLength(1);
+      const sessionId = sessions[0].id;
       expect(sessions[0].mediamtxSourceId).toBe(sourceId);
       expect(sessions[0].endedAt).toBeNull();
+      expect(sessions[0].peakViewers).toBe(3);
 
-      // Emit session.ended
+      // Emit session.ended with finalized totals and costs
       await redis.client.xadd(
         E2E_EVENTS_STREAM,
         '*',
@@ -427,12 +471,20 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
         'sourceId',
         sourceId,
         'ingestBytes',
-        '9876543',
+        '37500000',
+        'egressBytes',
+        '112500000',
+        'peakViewers',
+        '5',
+        'estCostCdnUsd',
+        '0.009563',
+        'estCostSelfhostUsd',
+        '0.000457',
         'ts',
         '2026-11-30T12:02:00.000Z',
       );
 
-      for (let attempt = 0; attempt < 20; attempt++) {
+      for (let attempt = 0; attempt < 25; attempt++) {
         const res = await request(app.getHttpServer())
           .get('/channels/me/sessions')
           .set('Authorization', `Bearer ${token}`)
@@ -444,7 +496,36 @@ describe('Control Plane (e2e against edgecast_test + Redis)', () => {
 
       expect(sessions).toHaveLength(1);
       expect(sessions[0].endedAt).toBe('2026-11-30T12:02:00.000Z');
-      expect(sessions[0].ingestBytes).toBe(9876543);
+      expect(sessions[0].ingestBytes).toBe(37500000);
+      expect(sessions[0].egressBytes).toBe(112500000);
+      expect(sessions[0].peakViewers).toBe(5);
+      expect(sessions[0].estCostCdnUsd).toBeCloseTo(0.009563, 6);
+      expect(sessions[0].estCostSelfhostUsd).toBeCloseTo(0.000457, 6);
+
+      // Owner can read /sessions/:id/metrics -> sees exactly 1 idempotent minute row
+      const metricsRes = await request(app.getHttpServer())
+        .get(`/sessions/${sessionId}/metrics`)
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+      expect(metricsRes.body.session.id).toBe(sessionId);
+      expect(metricsRes.body.metrics).toHaveLength(1);
+      expect(metricsRes.body.metrics[0]).toEqual({
+        minute: '2026-11-30T12:01:00.000Z',
+        ingestBytes: 18750000,
+        egressBytes: 56250000,
+        viewers: 3,
+      });
+
+      // IDOR check: another authenticated user gets 403 Forbidden
+      await request(app.getHttpServer())
+        .get(`/sessions/${sessionId}/metrics`)
+        .set('Authorization', `Bearer ${otherToken}`)
+        .expect(403);
+
+      // Unauthenticated request gets 401 Unauthorized
+      await request(app.getHttpServer())
+        .get(`/sessions/${sessionId}/metrics`)
+        .expect(401);
     });
   });
 });

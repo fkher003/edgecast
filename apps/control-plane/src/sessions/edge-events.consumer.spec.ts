@@ -27,9 +27,10 @@ describe('EdgeEventsConsumer', () => {
     });
   });
 
-  it('dispatches session.started and session.ended to SessionsService', async () => {
+  it('dispatches session.started, metrics.minute, and session.ended to SessionsService', async () => {
     const sessionsService = {
       handleSessionStarted: jest.fn().mockResolvedValue(undefined),
+      handleMetricsMinute: jest.fn().mockResolvedValue(undefined),
       handleSessionEnded: jest.fn().mockResolvedValue(undefined),
     } as unknown as SessionsService;
 
@@ -53,10 +54,33 @@ describe('EdgeEventsConsumer', () => {
     });
 
     await consumer.processEventFields({
+      type: 'metrics.minute',
+      slug: 'demo',
+      sourceId: 'src-1',
+      minute: '2026-11-30T12:01:00.000Z',
+      ingestBytes: '18750000',
+      egressBytes: '56250000',
+      viewers: '3',
+    });
+
+    expect(sessionsService.handleMetricsMinute).toHaveBeenCalledWith({
+      slug: 'demo',
+      sourceId: 'src-1',
+      minute: new Date('2026-11-30T12:01:00.000Z'),
+      ingestBytes: 18750000n,
+      egressBytes: 56250000n,
+      viewers: 3,
+    });
+
+    await consumer.processEventFields({
       type: 'session.ended',
       slug: 'demo',
       sourceId: 'src-1',
       ingestBytes: '1234567',
+      egressBytes: '3703701',
+      peakViewers: '5',
+      estCostCdnUsd: '0.000315',
+      estCostSelfhostUsd: '0.000228',
       ts: '2026-11-30T12:05:00.000Z',
     });
 
@@ -64,6 +88,10 @@ describe('EdgeEventsConsumer', () => {
       slug: 'demo',
       sourceId: 'src-1',
       ingestBytes: 1234567n,
+      egressBytes: 3703701n,
+      peakViewers: 5,
+      estCostCdnUsd: 0.000315,
+      estCostSelfhostUsd: 0.000228,
       ts: new Date('2026-11-30T12:05:00.000Z'),
     });
   });
