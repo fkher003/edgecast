@@ -1,0 +1,124 @@
+# Architecture Decision Records — EdgeCast
+
+Short, opinionated records of *why* the system looks the way it does. Each ADR follows:
+
+> **Context** → **Decision** → **Alternatives considered** → **Consequences** → **Interview notes (VI)**
+
+Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up when implemented) · `Superseded by ADR-xxx`.
+
+| ADR | Title | Status |
+|---|---|---|
+| [001](#adr-001--hybrid-architecture-nodejs-control-plane--rust-edge) | Hybrid architecture: Node.js control plane + Rust edge | Accepted |
+| [002](#adr-002--mediamtx-as-a-passthrough-media-layer--telemetry-source) | MediaMTX as a passthrough media layer + telemetry source | Accepted |
+| [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Planned (M1–M2) |
+| [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Planned (M2) |
+| [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Planned (M3) |
+| [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
+| [007](#adr-007--testing-strategy-on-windows--wsl2) | Testing strategy on Windows + WSL2 | Accepted |
+
+---
+
+## ADR-001 — Hybrid architecture: Node.js control plane + Rust edge
+
+**Status:** Accepted (M0)
+
+**Context.** A livestream platform has two very different workloads:
+1. *Control plane* — users, auth, channels, stream keys, session history. Low QPS, CRUD-heavy, needs fast iteration, ORM/migrations, and is what most Backend JDs ask for (Node/TS + PostgreSQL + Redis).
+2. *Realtime/edge* — ingest auth on the hot path, thousands of long-lived WebSocket connections (chat, viewer count), telemetry polling. Memory per connection, tail latency and predictable behaviour under overload matter far more than developer velocity.
+
+**Decision.**
+- **NestJS + Prisma + PostgreSQL + Redis** for the control plane. It is the *only* writer to PostgreSQL.
+- **Rust (tokio + axum)** for the edge engine: MediaMTX auth hook, WebSocket hub, telemetry + cost engine.
+- **MediaMTX** for media (see ADR-002), **Next.js** for the UI.
+- Services talk through Redis (cache + Streams + pub/sub) and a tiny internal HTTP API; no shared database access from Rust.
+
+**Alternatives considered.**
+- *All Node.js*: simplest, but a Node `ws` hub pays a GC'd heap + per-socket object overhead; we would have no measurable story about resource efficiency. (We still build a Node `ws` hub — as the benchmark baseline, ADR-006.)
+- *All Rust*: best efficiency, but the CRUD/auth part gains little from Rust and would be slower to build; worse match for typical JDs.
+- *Go edge*: a valid choice; Rust chosen for no-GC memory predictability and as a deliberate skill signal.
+
+**Consequences.**
+- (+) Each language is used where it has a clear, measurable advantage; benchmarks make the claim falsifiable.
+- (+) Rust edge is stateless apart from in-memory rooms → easy to restart/scale.
+- (−) Two toolchains, two deployables, a contract (WS JSON protocol, Redis keys/events) that must be kept in sync manually (we deliberately skipped codegen to stay lean — mitigated by contract tests).
+
+**Interview notes (VI).**
+- *Tại sao không viết hết bằng Rust?* → Phần CRUD/auth không phải bottleneck; dùng Node giúp ra tính năng nhanh và khớp hệ sinh thái (Prisma, Nest guard, Swagger). Rust chỉ đặt ở chỗ có số đo chứng minh (RAM/conn, p99 fan-out).
+- *Ranh giới giữa 2 service?* → Node là owner duy nhất của Postgres; Rust chỉ đọc cache Redis và bắn event qua Redis Streams. Một bảng chỉ có một writer → không tranh chấp schema/migration.
+- *Rủi ro?* → Contract giữa 2 bên viết tay; giảm thiểu bằng test tích hợp gửi/nhận JSON thật.
+
+---
+
+## ADR-002 — MediaMTX as a passthrough media layer + telemetry source
+
+**Status:** Accepted (M0, telemetry part validated by spike — see below)
+
+**Context.** Writing an RTMP/HLS stack from scratch is a multi-month effort with no CV value relative to the risk. The product goal is *cost transparency* and *resource efficiency*, which also argues against server-side transcoding (CPU is the most expensive part of live video infra after egress).
+
+**Decision.**
+- Use **MediaMTX** (pinned `1.21.4`, `-ffmpeg` image variant for healthcheck + simulator) for RTMP ingest and **LL-HLS** delivery (1 s segments, 200 ms parts). WebRTC/WHEP is a stretch goal.
+- **No transcoding / no ABR**: the publisher's H.264/AAC is remuxed as-is. The simulator and OBS guide use a 1 s GOP so segments align.
+- HLS muxers are created **on demand** (`hlsAlwaysRemux: no`) → channels with zero viewers cost no remux CPU.
+- **Telemetry source:** the Rust edge polls the MediaMTX `1.21.4` Control API (`:9997`). The M0 empirical spike (`scripts/spike/telemetry-spike.ps1`, 2500k H.264 + 128k AAC ingest) resolved which routes and counters reflect real network traffic:
+  - **Actual v3 routes** on `1.21.4`: `/v3/paths/list`, `/v3/hlsmuxers/list`, `/v3/rtmpconns/list` (no nested slash).
+  - **Phase 1 (0 viewers, 12 s):** `paths[].bytesReceived` measured **2,757.4 kbps**; `paths[].bytesSent = 0`; no HLS muxer existed (`hlsAlwaysRemux: no` confirmed). `ffprobe` on LL-HLS returned `audio:aac, video:h264`.
+  - **Phase 2 (2 active HLS viewers, 20 s, after `ffprobe` exited):**
+    - `paths[].bytesReceived` delta: **2,673.6 kbps** (within +1.7% of configured 2,628k + container framing) → **use for ingest**.
+    - `paths[].bytesSent` delta: **8,020.8 kbps** (**3.0×** ingest!) because `paths[].readers` still held 3 `hlsSession` entries (the 2 active viewers + the recently exited `ffprobe` session until idle timeout), and `paths[].bytesSent` counts internal fan-out bytes to every registered reader regardless of actual HTTP downloads.
+    - `hlsmuxers[].bytesSent` delta: **5,508.6 kbps** (**2.06×** ingest — 2 real viewers + fMP4/HTTP framing) → **use for HLS egress**.
+  - **Consequence for M4 poller:** accumulate ingest deltas from `/v3/paths/list` (`bytesReceived`) and HLS egress deltas from `/v3/hlsmuxers/list` (`bytesSent`), handling monotonic counter resets whenever an on-demand HLS muxer closes and reopens (`if current < prev { delta = current }`). Also use `paths[].tracks2` for resolution/codec metadata.
+
+**Alternatives considered.**
+- *nginx-rtmp*: unmaintained, no LL-HLS, no API.
+- *SRS / Ant Media / Owncast*: heavier or more opinionated; MediaMTX is a single static binary with a clean v3 API and an HTTP auth hook — exactly the integration points we need.
+- *Transcoding ladder (FFmpeg/GStreamer)*: better viewer experience on bad networks, but multiplies CPU cost per channel — out of scope, documented as future work.
+- *Measuring egress with a Rust reverse proxy in front of HLS*: most precise per-viewer accounting, but adds a hop; kept as stretch goal "Rust HLS edge cache".
+
+**Consequences.**
+- (+) Near-zero CPU per channel (remux only), simple ops, industry-standard players (hls.js) work out of the box.
+- (−) Viewers get a single quality; ~2–3 s glass-to-glass with LL-HLS (WebRTC would be < 1 s).
+- (−) Telemetry is sampled (poll interval) — fine for cost dashboards, not for billing-grade accounting.
+
+**Interview notes (VI).**
+- *Sao không tự viết RTMP server bằng Rust?* → Không phải bài toán cốt lõi; rủi ro cao. Tự viết phần có giá trị đo được (realtime hub, auth hook, telemetry), còn media dùng chuẩn công nghiệp.
+- *Không transcode thì sao?* → Đánh đổi có chủ đích để tối ưu CPU/chi phí; ABR là roadmap. Khi cần có thể thêm worker transcoding riêng, scale độc lập.
+- *Đo băng thông egress bằng cách nào cho đúng?* → Qua spike thực nghiệm ở M0 trên MediaMTX 1.21.4: phát hiện `paths[].bytesSent` đếm fan-out nội bộ tới mọi `hlsSession` (kể cả phiên vừa thoát chưa hết timeout → bị đội từ 2× lên 3×), nên phải lấy ingest từ `paths[].bytesReceived` và egress HTTP thực tế từ `hlsmuxers[].bytesSent` (xử lý reset khi muxer on-demand đóng/mở lại).
+
+---
+
+## ADR-003 — Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook
+
+**Status:** Planned (M1–M2). Summary of the intended decision:
+stream key = `live_` + 32 random bytes (base62), shown exactly once; DB stores SHA-256 (high-entropy secret → no need for a slow KDF like argon2; enables O(1) indexed lookup). Redis `sk:{hash}` write-through cache. MediaMTX `authMethod: http` → Rust hook checks key ↔ slug match, fails **closed** on timeout. Rotating a key while live publishes `key.revoked` → Rust kicks the RTMP connection via MediaMTX API.
+
+## ADR-004 — Redis Streams as the Rust → Node boundary (single DB writer)
+
+**Status:** Planned (M2). Summary: Rust emits `session.started|ended` and `metrics.minute` to Stream `edge:events`; NestJS consumes with a consumer group (at-least-once) and writes idempotently. Chosen over Rust→Postgres (two writers, two migration owners) and over HTTP callbacks (no buffering/replay if Node is down).
+
+## ADR-005 — WebSocket backpressure, rate limiting and horizontal-scale path
+
+**Status:** Planned (M3). Summary: tuned tungstenite buffers, serialize-once fan-out, per-room `broadcast` with lag strikes, send timeouts that drop slow consumers, `governor` (GCRA) per connection + per IP, global connection `Semaphore`, coalesced viewer counts every 2 s. **Horizontal scale is documented, not implemented** (YAGNI for the MVP): N hub replicas behind an LB, chat fan-out via Redis pub/sub `chat:{slug}`, viewer counts via `viewers:{slug}` hash (instanceId → count, TTL).
+
+## ADR-006 — Benchmark methodology: Rust hub vs Node.js `ws`
+
+**Status:** Planned (M6). Summary: same JSON protocol and limits in both hubs, both in Docker with identical `cpus`/`mem_limit`, Rust `loadgen` inside the compose network (avoids Windows ephemeral-port limits), scenarios at 1k–5k connections, 3 runs each, report median + machine spec.
+
+---
+
+## ADR-007 — Testing strategy on Windows + WSL2
+
+**Status:** Accepted (M0)
+
+**Context.** Development happens on Windows with Docker Desktop (WSL2 backend). Testcontainers on this setup is slow (container per test suite) and occasionally flaky (named-pipe/socket discovery, Ryuk reaper).
+
+**Decision.**
+- Integration tests use the **long-running `postgres` and `redis` services from `docker-compose.yml`**. Postgres creates a dedicated `edgecast_test` database on first start (`infra/postgres/init/01-create-test-db.sql`); test suites reset their own schema/keys.
+- Rust integration tests that need Redis/MediaMTX are `#[ignore]` by default and run locally with `cargo test -- --ignored`; CI runs only fmt/clippy/lint/unit tests (Playwright and full-stack tests run locally).
+- An FFmpeg simulator (`scripts/simulate-stream.ps1` or compose profile `simulate`) replaces OBS in every end-to-end check.
+
+**Consequences.**
+- (+) Fast feedback, no extra moving parts, identical services to dev.
+- (−) Tests require `docker compose up -d` first; parallel test runs must not share keys (prefix per suite).
+
+**Interview notes (VI).**
+- *Sao không dùng Testcontainers?* → Trên Windows/WSL2 chậm và dễ lỗi; dùng service Compose sẵn có + DB test riêng cho tốc độ và ổn định. Trên Linux CI hoàn toàn có thể chuyển sang Testcontainers nếu cần cô lập mạnh hơn.

@@ -1,0 +1,45 @@
+# MediaMTX config for EdgeCast (M0).
+# Only keys we care about are set; everything else falls back to MediaMTX defaults.
+# M0: auth is permissive (internal users). M2 switches to `authMethod: http` -> Rust edge hook.
+
+logLevel: info
+logDestinations: [stdout]
+
+# ---- Auth (M0: open publish/read; API/metrics open but the ports are bound to 127.0.0.1 in compose) ----
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: api
+      - action: metrics
+
+# ---- Control API & Prometheus metrics (telemetry source for the Rust edge) ----
+api: yes
+apiAddress: :9997
+metrics: yes
+metricsAddress: :9998
+
+# ---- Protocols: RTMP in, LL-HLS out. Everything else off (smaller attack surface, less RAM) ----
+rtsp: no
+srt: no
+webrtc: no # stretch goal (WHEP); ICE/UDP on Docker Desktop needs extra work
+rtmp: yes
+rtmpAddress: :1935
+
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigin: "*"
+hlsVariant: lowLatency
+hlsSegmentCount: 7
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+hlsAlwaysRemux: no # muxer is created on first viewer -> zero cost for channels nobody watches
+
+# ---- Paths: one path per channel, live/<slug> ----
+paths:
+  "~^live/[a-z0-9-]{3,32}$":
+    overridePublisher: no # a second publisher on a live channel is rejected

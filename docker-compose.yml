@@ -1,0 +1,107 @@
+name: edgecast
+
+x-ffmpeg-image: &ffmpeg-image bluenviron/mediamtx:1.21.4-ffmpeg
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-edgecast}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-edgecast}
+      POSTGRES_DB: ${POSTGRES_DB:-edgecast}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # Stream keys in Redis are a cache (Postgres is the source of truth), so no persistence is needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mediamtx:
+    # -ffmpeg variant = alpine base: has a shell + wget for the healthcheck, and ffmpeg for the simulator.
+    image: *ffmpeg-image
+    restart: unless-stopped
+    volumes:
+      - ./infra/mediamtx/mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - "1935:1935"            # RTMP ingest (OBS / FFmpeg)
+      - "8888:8888"            # LL-HLS playback
+      - "127.0.0.1:9997:9997"  # Control API (internal)
+      - "127.0.0.1:9998:9998"  # Prometheus metrics (internal)
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9997/v3/paths/list || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # docker compose --profile simulate up -d stream-sim
+  stream-sim:
+    profiles: ["simulate"]
+    image: *ffmpeg-image
+    depends_on:
+      mediamtx:
+        condition: service_healthy
+    restart: on-failure
+    entrypoint: ["ffmpeg"]
+    command:
+      - -hide_banner
+      - -loglevel
+      - warning
+      - -re
+      - -f
+      - lavfi
+      - -i
+      - testsrc2=size=1280x720:rate=30
+      - -f
+      - lavfi
+      - -i
+      - sine=frequency=440:sample_rate=48000
+      - -c:v
+      - libx264
+      - -preset
+      - veryfast
+      - -tune
+      - zerolatency
+      - -b:v
+      - ${SIM_VIDEO_BITRATE:-2500k}
+      - -maxrate
+      - ${SIM_VIDEO_BITRATE:-2500k}
+      - -bufsize
+      - 5000k
+      - -g
+      - "30"
+      - -keyint_min
+      - "30"
+      - -sc_threshold
+      - "0"
+      - -pix_fmt
+      - yuv420p
+      - -c:a
+      - aac
+      - -b:a
+      - 128k
+      - -ar
+      - "48000"
+      - -f
+      - flv
+      - rtmp://mediamtx:1935/live/${SIM_SLUG:-demo}?key=${SIM_KEY:-live_devkey_change_me}
+
+volumes:
+  pgdata:

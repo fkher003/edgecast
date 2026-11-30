@@ -1,0 +1,12 @@
+[package]
+name = "edge"
+description = "EdgeCast realtime & edge engine: ingest auth hook, WebSocket hub, telemetry/cost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

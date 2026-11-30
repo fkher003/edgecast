@@ -1,0 +1,21 @@
+{
+  "name": "edgecast",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Resource-efficient livestream MVP with transparent bandwidth cost (Rust edge + NestJS control plane + MediaMTX + Next.js)",
+  "workspaces": [
+    "apps/*",
+    "bench/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "infra:up": "docker compose up -d --wait",
+    "infra:down": "docker compose down",
+    "infra:reset": "docker compose down -v",
+    "sim": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/simulate-stream.ps1",
+    "spike:telemetry": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/spike/telemetry-spike.ps1",
+    "rust:check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+  }
+}
