@@ -42,3 +42,17 @@ jobs:
       - run: npm run build -w control-plane
       # E2E tests against PostgreSQL/Redis run locally via `npm run test:e2e -w control-plane`.
       - run: npm run test -w control-plane
+
+  web:
+    name: web (lint, production build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint -w web
+      # Playwright E2E runs locally against Docker Compose (`npm run e2e:web`).
+      - run: npm run build -w web
