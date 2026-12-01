@@ -54,6 +54,7 @@ function Wait-HttpOk([string]$Url, [int]$TimeoutSec = 15) {
 $bgProcs = @()
 try {
     Write-Host "[0/6] Ensuring MediaMTX is up with HTTP auth hook, starting Control Plane & Rust Edge..." -ForegroundColor Cyan
+    $env:MTX_AUTHHTTPADDRESS = "http://host.docker.internal:8080/hooks/mediamtx/auth"
     docker compose up -d --force-recreate --wait mediamtx | Out-Null
 
     $cpProc = Start-Process -FilePath "node" -ArgumentList $cpEntry -NoNewWindow -PassThru

@@ -3,6 +3,7 @@ name: edgecast
 x-ffmpeg-image: &ffmpeg-image bluenviron/mediamtx:1.21.4-ffmpeg
 
 services:
+  # ---- Stateful & Media Infrastructure ----
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
@@ -24,7 +25,7 @@ services:
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
-    # Stream keys in Redis are a cache (Postgres is the source of truth), so no persistence is needed.
+    # Stream keys in Redis are a cache (Postgres is the source of truth), so no RDB/AOF is needed.
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     ports:
       - "127.0.0.1:6379:6379"
@@ -35,12 +36,13 @@ services:
       retries: 20
 
   mediamtx:
-    # -ffmpeg variant = alpine base: has a shell + wget for the healthcheck, and ffmpeg for the simulator.
+    # -ffmpeg variant = alpine base: includes shell + wget for healthcheck, and ffmpeg for stream-sim.
     image: *ffmpeg-image
     restart: unless-stopped
     environment:
-      # Override with http://edge:8080/hooks/mediamtx/auth when running edge inside Compose
-      MTX_AUTHHTTPADDRESS: ${MTX_AUTHHTTPADDRESS:-http://host.docker.internal:8080/hooks/mediamtx/auth}
+      # Full-stack Compose uses `http://edge:8080/...`. For local host `cargo run`, set
+      # MTX_AUTHHTTPADDRESS=http://host.docker.internal:8080/hooks/mediamtx/auth.
+      MTX_AUTHHTTPADDRESS: ${MTX_AUTHHTTPADDRESS:-http://edge:8080/hooks/mediamtx/auth}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -56,7 +58,89 @@ services:
       timeout: 3s
       retries: 20
 
-  # docker compose --profile simulate up -d stream-sim
+  # ---- Application Services ----
+  control-plane:
+    build:
+      context: .
+      dockerfile: apps/control-plane/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      CONTROL_PLANE_PORT: "4000"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-edgecast}:${POSTGRES_PASSWORD:-edgecast}@postgres:5432/${POSTGRES_DB:-edgecast}?schema=public
+      REDIS_URL: redis://redis:6379
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev_jwt_access_secret_change_in_prod_32chars}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-dev_internal_shared_secret_change_me}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      COOKIE_SECURE: "false"
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:4000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  edge:
+    build:
+      context: .
+      dockerfile: crates/edge/Dockerfile
+      target: edge
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+      mediamtx:
+        condition: service_healthy
+      control-plane:
+        condition: service_healthy
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      EDGE_LISTEN_ADDR: 0.0.0.0:8080
+      REDIS_URL: redis://redis:6379
+      CONTROL_PLANE_URL: http://control-plane:4000
+      MEDIAMTX_API_URL: http://mediamtx:9997
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev_jwt_access_secret_change_in_prod_32chars}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET:-dev_internal_shared_secret_change_me}
+      EDGE_PRICING_CONFIG_PATH: /app/config/pricing.yaml
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_CONTROL_PLANE_URL: ${NEXT_PUBLIC_CONTROL_PLANE_URL:-http://localhost:4000}
+        NEXT_PUBLIC_EDGE_HTTP_URL: ${NEXT_PUBLIC_EDGE_HTTP_URL:-http://localhost:8080}
+        NEXT_PUBLIC_EDGE_WS_URL: ${NEXT_PUBLIC_EDGE_WS_URL:-ws://localhost:8080/ws}
+        NEXT_PUBLIC_HLS_BASE_URL: ${NEXT_PUBLIC_HLS_BASE_URL:-http://localhost:8888}
+        NEXT_PUBLIC_RTMP_INGEST_URL: ${NEXT_PUBLIC_RTMP_INGEST_URL:-rtmp://localhost:1935/live}
+    restart: unless-stopped
+    depends_on:
+      control-plane:
+        condition: service_healthy
+      edge:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:3000"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---- Optional Synthetic RTMP Publisher (no OBS required) ----
+  # Run after seeding demo user: docker compose --profile simulate up -d stream-sim
   stream-sim:
     profiles: ["simulate"]
     image: *ffmpeg-image

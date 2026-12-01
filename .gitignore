@@ -20,6 +20,9 @@ playwright-report/
 bench/results/raw/
 scripts/spike/out/
 
+# Local-only personal interview prep notes
+docs/CV_AND_INTERVIEW.md
+
 # OS / editors
 .DS_Store
 Thumbs.db

@@ -42,7 +42,8 @@ $bgProcs = @()
 $wsClient = $null
 try {
     Write-Host "[0/5] Starting MediaMTX, Control Plane (:4000), and Rust Edge (:8080, flush=${MetricsFlushSec}s)..." -ForegroundColor Cyan
-    docker compose up -d --wait mediamtx postgres redis | Out-Null
+    $env:MTX_AUTHHTTPADDRESS = "http://host.docker.internal:8080/hooks/mediamtx/auth"
+    docker compose up -d --force-recreate --wait mediamtx postgres redis | Out-Null
 
     $cpProc = Start-Process -FilePath "node" -ArgumentList $cpEntry -NoNewWindow -PassThru
     $bgProcs += $cpProc

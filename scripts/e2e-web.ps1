@@ -31,7 +31,8 @@ function Wait-Http([string]$Url, [int]$TimeoutSec = 25) {
 $bgProcs = @()
 try {
     Write-Host "[1/4] Ensuring Compose infra + demo seed..." -ForegroundColor Cyan
-    docker compose up -d --wait postgres redis mediamtx | Out-Null
+    $env:MTX_AUTHHTTPADDRESS = "http://host.docker.internal:8080/hooks/mediamtx/auth"
+    docker compose up -d --force-recreate --wait postgres redis mediamtx | Out-Null
     $env:DATABASE_URL = "postgresql://edgecast:edgecast@127.0.0.1:5432/edgecast?schema=public"
     npm.cmd run seed -w control-plane | Out-Null
 

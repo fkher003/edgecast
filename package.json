@@ -11,9 +11,11 @@
     "node": ">=22"
   },
   "scripts": {
-    "infra:up": "docker compose up -d --wait",
-    "infra:down": "docker compose down",
-    "infra:reset": "docker compose down -v",
+    "up": "docker compose up -d --build --wait",
+    "down": "docker compose --profile simulate down",
+    "infra:up": "docker compose up -d --wait postgres redis mediamtx",
+    "infra:down": "docker compose --profile simulate down",
+    "infra:reset": "docker compose --profile simulate down -v",
     "sim": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/simulate-stream.ps1",
     "spike:telemetry": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/spike/telemetry-spike.ps1",
     "e2e:ingest": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-ingest.ps1",
