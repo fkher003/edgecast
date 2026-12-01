@@ -1,0 +1,78 @@
+name: edgecast-bench
+
+services:
+  redis-bench:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  edge-bench:
+    build:
+      context: .
+      dockerfile: crates/edge/Dockerfile
+      target: edge
+    depends_on:
+      redis-bench:
+        condition: service_healthy
+    cpus: 1.0
+    mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      RUST_LOG: warn
+      REDIS_URL: redis://redis-bench:6379
+      MEDIAMTX_API_URL: http://127.0.0.1:19997
+      JWT_ACCESS_SECRET: dev_jwt_access_secret_change_in_prod_32chars
+      EDGE_WS_MAX_CONNECTIONS: "10000"
+      EDGE_WS_MAX_CONNS_PER_IP: "10000"
+      EDGE_WS_MAX_MESSAGE_BYTES: "2048"
+      EDGE_WS_ROOM_BROADCAST_CAPACITY: "512"
+      EDGE_WS_CHAT_RATE_PER_SEC: "100"
+      EDGE_WS_CHAT_BURST: "200"
+      EDGE_WS_IP_CHAT_RATE_PER_SEC: "10000"
+      EDGE_WS_IP_CHAT_BURST: "20000"
+      EDGE_WS_SEND_TIMEOUT_MS: "5000"
+      EDGE_WS_MAX_LAG_STRIKES: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  node-ws-bench:
+    build:
+      context: .
+      dockerfile: bench/node-ws-baseline/Dockerfile
+    cpus: 1.0
+    mem_limit: 512m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      PORT: "8081"
+      JWT_ACCESS_SECRET: dev_jwt_access_secret_change_in_prod_32chars
+      EDGE_WS_MAX_CONNECTIONS: "10000"
+      EDGE_WS_MAX_MESSAGE_BYTES: "2048"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/healthz || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  loadgen:
+    profiles: ["runner"]
+    build:
+      context: .
+      dockerfile: crates/edge/Dockerfile
+      target: loadgen
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536

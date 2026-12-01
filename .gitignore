@@ -8,6 +8,8 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+test-results/
+playwright-report/
 
 # Env / secrets
 .env

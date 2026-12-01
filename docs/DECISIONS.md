@@ -13,7 +13,7 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 | [003](#adr-003--stream-keys-sha-256-show-once-kick-on-revoke-fail-closed-hook) | Stream keys: SHA-256, show-once, kick on revoke, fail-closed hook | Accepted |
 | [004](#adr-004--redis-streams-as-the-rust--node-boundary-single-db-writer) | Redis Streams as the Rust → Node boundary (single DB writer) | Accepted |
 | [005](#adr-005--websocket-backpressure-rate-limiting-and-horizontal-scale-path) | WebSocket backpressure, rate limiting and horizontal-scale path | Accepted |
-| [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Planned (M6) |
+| [006](#adr-006--benchmark-methodology-rust-hub-vs-nodejs-ws) | Benchmark methodology: Rust hub vs Node.js `ws` | Accepted |
 | [007](#adr-007--testing-strategy-on-windows--wsl2) | Testing strategy on Windows + WSL2 | Accepted |
 | [008](#adr-008--transparent-cost-model--configpricingyaml) | Transparent cost model & `config/pricing.yaml` | Accepted |
 
@@ -189,7 +189,33 @@ Status values: `Accepted` · `Planned (Mx)` (decided in principle, written up wh
 
 ## ADR-006 — Benchmark methodology: Rust hub vs Node.js `ws`
 
-**Status:** Planned (M6). Summary: same JSON protocol and limits in both hubs, both in Docker with identical `cpus`/`mem_limit`, Rust `loadgen` inside the compose network (avoids Windows ephemeral-port limits), scenarios at 1k–5k connections, 3 runs each, report median + machine spec.
+**Status:** Accepted (M6 — full results in [`docs/BENCHMARKS.md`](./BENCHMARKS.md) and [`bench/results/summary.json`](../bench/results/summary.json))
+
+**Context.** Claiming "Rust is faster and uses less memory" on a CV without reproducible, apples-to-apples evidence invites skepticism in backend interviews. At the same time, benchmarking high-concurrency WebSockets on a Windows laptop with Docker Desktop (WSL2) has real pitfalls: Windows host ephemeral-port exhaustion (~16k–28k ports per IP pair), container warm-heap drift across runs, clock skew if latency is measured across machines, and unfair comparisons where the baseline omits basic optimizations.
+
+**Decision.**
+- **Fair Node.js baseline (`bench/node-ws-baseline`):** Built on Node.js 22 + `ws` + `jsonwebtoken` implementing the **exact same protocol** and optimizations as Rust Edge: local HS256 JWT verification, serialize-once fan-out (`JSON.stringify` once per broadcast), `maxPayload: 2048`, `perMessageDeflate: false`, 50-message room ring buffer, 2 s coalesced viewer counts, and slow-consumer eviction on `bufferedAmount > 64 KiB`.
+- **Identical cgroup caps (`docker-compose.bench.yml`):** Both `edge-bench` (Rust `--release`) and `node-ws-bench` run with `cpus: 1.0`, `mem_limit: 512m`, and `ulimits.nofile: 65536`. Both are cold-restarted before every single run.
+- **In-network Rust `loadgen` (`crates/loadgen`):** Runs inside the same Docker bridge network (eliminating Windows host ephemeral-port and NAT bottlenecks). Senders embed both `clientTsMs` and microsecond timestamps; because senders and receivers share one container clock, `HdrHistogram` records zero-skew end-to-end broadcast latency (`p50`, `p95`, `p99`).
+- **WSL2-safe reproducible scenarios (3 runs each, report median):**
+  - `idle-3k` (3,000 connections, 10 rooms, 0 chat): Rust **30.65 MB** RSS / **4.4%** CPU vs Node **81.15 MB** RSS / **10.3%** CPU (**2.65×** lower RSS).
+  - `chat-storm-1k` (1,000 connections / 20 rooms, ~10.4k deliveries/s): Rust **16.91 MB** RSS, **17.1%** CPU, **p99 42.53 ms** vs Node **77.98 MB** RSS, **28.3%** CPU, **p99 93.95 ms** (**4.61×** lower RSS, **2.21×** lower p99).
+  - `fanout-1500` (1,500 connections in 1 room, ~15.6k deliveries/s): Rust **19.94 MB** RSS, **22.1%** CPU, **p99 86.78 ms** vs Node **78.58 MB** RSS, **31.6%** CPU, **p99 141.44 ms** (**3.94×** lower RSS, **1.63×** lower p99, **0 drops**).
+
+**Alternatives considered.**
+- *Running `k6` or Artillery from Windows host*: hits Windows ephemeral-port/loopback overhead and requires extra tooling; a small Rust `loadgen` crate inside Docker is self-contained, fast, and speaks our custom JSON protocol natively.
+- *Pushing 20k–50k connections on WSL2*: unstable on a single 7.6 GB WSL2 VM where `loadgen` and target share memory/CPU; 1k–3k connections with 10k–15.6k msg/s fan-out cleanly saturates single-core differences with <1% RSS variance across runs.
+- *Testing only Rust without a baseline*: numbers like "20 MB RSS" mean much less without a direct Node.js comparison under identical constraints.
+
+**Consequences.**
+- (+) Falsifiable, reproducible numbers (`npm.cmd run bench`) committed with machine spec and raw methodology.
+- (+) Exposes real runtime nuances (e.g., Node's 71.5 MB cold baseline RSS absorbs small connection deltas into pre-allocated V8 heap pages, while Rust starts at 7.7 MB and scales predictably without GC tail spikes).
+- (−) Single-host co-located `loadgen` means absolute p99 numbers reflect WSL2 scheduling noise as well as server overhead — valid for relative comparison, not bare-metal production capacity claims.
+
+**Interview notes (VI).**
+- *Làm sao đảm bảo benchmark Rust vs Node công bằng chứ không "dìm hàng" Node?* → Cả hai đều chạy trong Docker với đúng cùng giới hạn **1.0 CPU, 512 MB RAM**, cùng tắt `perMessageDeflate`, cùng **serialize JSON đúng 1 lần** trước khi fan-out, cùng verify JWT cục bộ và gộp viewer count 2s; restart container trước mỗi lượt và chạy **3 lượt lấy median**.
+- *Tại sao trên bảng kết quả, `Delta KB/conn` của Node lại nhỏ hơn Rust ở `idle-3k` (`3.31 KB` vs `7.85 KB`)?* → Vì Node.js/V8 cấp phát trước (pre-allocate) sẵn ~**71.5 MB** heap ngay khi khởi động (0 kết nối), nên 3.000 kết nối ban đầu ăn vào vùng nhớ đã cấp sẵn đó; còn Rust khởi động chỉ tốn **7.7 MB** và chỉ cấp phát đúng theo số kết nối thật — tổng RSS ở 3.000 conn vẫn chỉ **30.65 MB** so với **81.15 MB** của Node (**ít hơn 2.65×**).
+- *Giới hạn khi đo trên Windows/WSL2 là gì?* → Nếu chạy loadgen từ Windows host sẽ đụng trần ephemeral port và NAT loopback, nên phải chạy `loadgen` trong cùng mạng Docker bridge; đồng thời ghi rõ cấu hình máy và việc `loadgen` chia sẻ CPU host trong `docs/BENCHMARKS.md` để không phóng đại số liệu.
 
 ---
 

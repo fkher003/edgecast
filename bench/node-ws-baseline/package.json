@@ -1,0 +1,14 @@
+{
+  "name": "node-ws-baseline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Fair Node.js + ws benchmark baseline mirroring EdgeCast Rust WS Hub protocol",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "jsonwebtoken": "^9.0.2",
+    "ws": "^8.18.3"
+  }
+}

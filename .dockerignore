@@ -1,0 +1,10 @@
+.git/
+target/
+node_modules/
+apps/web/.next/
+apps/control-plane/dist/
+bench/results/
+scripts/spike/out/
+test-results/
+playwright-report/
+*.log

@@ -19,6 +19,7 @@
     "e2e:ingest": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-ingest.ps1",
     "e2e:telemetry": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-telemetry.ps1",
     "e2e:web": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/e2e-web.ps1",
+    "bench": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bench/run-bench.ps1",
     "rust:check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
     "lint": "npm run lint -w control-plane && npm run lint -w web",
     "build": "npm run build -w control-plane && npm run build -w web",
