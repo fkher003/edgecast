@@ -98,6 +98,8 @@ test.describe('EdgeCast Watch & Studio E2E (live LL-HLS + WS chat + cost telemet
 
       // Save screenshots if requested by runner
       if (process.env.E2E_SCREENSHOT_DIR) {
+        await pageA.evaluate(() => window.scrollTo(0, 0));
+        await pageA.waitForTimeout(300);
         await pageA.screenshot({
           path: `${process.env.E2E_SCREENSHOT_DIR}/watch-demo.png`,
           fullPage: true,
@@ -105,6 +107,8 @@ test.describe('EdgeCast Watch & Studio E2E (live LL-HLS + WS chat + cost telemet
         await pageA.goto('/studio');
         await expect(pageA.getByTestId('uplot-chart').locator('canvas')).toBeVisible();
         await pageA.waitForTimeout(2500);
+        await pageA.evaluate(() => window.scrollTo(0, 0));
+        await pageA.waitForTimeout(200);
         await pageA.screenshot({
           path: `${process.env.E2E_SCREENSHOT_DIR}/studio-dashboard.png`,
           fullPage: true,

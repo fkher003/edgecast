@@ -1,6 +1,9 @@
 # EdgeCast
 
-**Resource-efficient livestreaming MVP with real-time bandwidth & cost transparency** — pairing a **NestJS + PostgreSQL + Redis** control plane with a low-footprint **Rust (`tokio` + `axum`)** realtime edge engine and **MediaMTX** LL-HLS delivery.
+[![CI](https://github.com/fkher003/edgecast/actions/workflows/ci.yml/badge.svg)](https://github.com/fkher003/edgecast/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
+
+**Resource-efficient livestreaming platform with real-time bandwidth & cost transparency** — pairing a **NestJS + PostgreSQL + Redis** control plane with a low-footprint **Rust (`tokio` + `axum`)** realtime edge engine and **MediaMTX** LL-HLS delivery.
 
 > Built to prove two claims with reproducible numbers:
 > 1. Putting **Rust** specifically on the realtime WebSocket & ingest hot path cuts memory footprint by **2.65×–4.61×** and tail latency (`p99`) by **1.63×–2.21×** compared to an equally optimized Node.js `ws` hub under identical `1 CPU / 512 MB` Docker cgroup limits.
@@ -132,7 +135,7 @@ edgecast/
 
 - **[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)** — Mermaid diagrams (hybrid topology, ingest auth & kick sequence, telemetry pipeline), Redis keyspace, failure modes.
 - **[`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md)** — Reproducible Rust vs. Node.js `ws` benchmark report with machine specs and caveats.
-- **[`docs/DECISIONS.md`](./docs/DECISIONS.md)** — 8 core Architecture Decision Records (Context → Decision → Alternatives → Consequences → Interview Notes).
+- **[`docs/DECISIONS.md`](./docs/DECISIONS.md)** — 8 core Architecture Decision Records (Context → Decision → Alternatives → Consequences).
 
 ---
 
